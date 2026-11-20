@@ -12,6 +12,28 @@ omp) and retains session files for conversation resume. Queued steering and
 follow-up requests leave the original
 caller's run open; only its owning request closes the live session process.
 
+Handlers may return structured application output alongside their reply:
+
+```python
+{
+    "content": "Please review the proposed request.",
+    "output_data": {"proposal": {"proposalId": "example", "proposalVersion": "1"}},
+    "metadata": {},
+}
+```
+
+The bridge preserves an explicit `output_data` dictionary from the handler's
+final result. The executor stores its keys in the task's `outputData` alongside
+the reply's `content`, and returns the structured output as an A2A data part.
+Streaming carries the final structured output in the same SDK message as the
+accumulated text. Plain replies keep their existing `{"content": ...}` storage
+shape. Failed or canceled turns do not expose structured output.
+
+This transport does not parse proposal objects from chat text or request
+metadata. Application handlers validate their own output contract; consumers
+still verify the emitting task's ownership and the exact proposal version
+before acting. Task identity, tenant, agent and lifecycle remain executor-owned.
+
 See [development guidance](AGENTS.md), the [development plan](docs/DEVELOPMENT_PLAN.md),
 the [long-running tasks and SSE delivery plan](docs/LONG_RUNNING_TASKS_DEVELOPMENT_PLAN.md),
 and the [pi integration plan](docs/PI_INTEGRATION_PLAN.md),

@@ -260,6 +260,17 @@ def _agent_parts_message(
     return message
 
 
+def _result_output_data(result: Any) -> dict[str, Any] | None:
+    payload = (
+        dict(result.output_data)
+        if not result.error and not (result.metadata or {}).get("canceled")
+        else {}
+    )
+    if result.content or payload:
+        payload["content"] = result.content
+    return payload or None
+
+
 async def _emit_event(event_queue: EventQueue, event: Any) -> None:
     """Emit an event across supported A2A SDK EventQueue API versions."""
     if hasattr(event_queue, "enqueue_event"):
@@ -883,6 +894,12 @@ class A2ADaemonExecutor(AgentExecutor):
                     reply = _agent_parts_message(
                         text=result.content,
                         files=result.output_files,
+                        data_parts=(
+                            [result.output_data]
+                            if result.output_data
+                            and not (result.metadata or {}).get("canceled")
+                            else None
+                        ),
                         context_id=effective_context_id,
                     )
                     # Stamp the reply Message with the tracking id so the
@@ -907,11 +924,7 @@ class A2ADaemonExecutor(AgentExecutor):
                                 status=(
                                     "failed" if result.error else "completed"
                                 ),
-                                output_data=(
-                                    {"content": result.content}
-                                    if result.content
-                                    else None
-                                ),
+                                output_data=_result_output_data(result),
                                 context_id=effective_context_id,
                                 updated_by="a2a_daemon",
                             )
@@ -1139,7 +1152,7 @@ class A2ADaemonExecutor(AgentExecutor):
                                 task_type=task_type,
                                 assigned_agent_id=agent_uuid or "",
                                 status="canceled" if (result.metadata or {}).get("canceled") else "failed" if result.error else "completed",
-                                output_data={"content": result.content} if result.content else None,
+                                output_data=_result_output_data(result),
                                 context_id=effective_context_id,
                                 updated_by="a2a_daemon",
                             )
@@ -1199,6 +1212,12 @@ class A2ADaemonExecutor(AgentExecutor):
                         _agent_parts_message(
                             text=result.content,
                             files=result.output_files,
+                            data_parts=(
+                                [result.output_data]
+                                if result.output_data
+                                and not (result.metadata or {}).get("canceled")
+                                else None
+                            ),
                             context_id=effective_context_id,
                         ),
                     )
@@ -1215,7 +1234,7 @@ class A2ADaemonExecutor(AgentExecutor):
                             task_type=task_type,
                             assigned_agent_id=agent_uuid or "",
                             status="failed" if result.error else "completed",
-                            output_data={"content": result.content} if result.content else None,
+                            output_data=_result_output_data(result),
                             context_id=effective_context_id,
                             updated_by="a2a_daemon",
                         )

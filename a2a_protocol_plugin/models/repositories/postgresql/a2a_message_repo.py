@@ -22,6 +22,7 @@ from graphene import ResolveInfo
 
 from ....handlers.config import Config
 from ....types.a2a_message import A2AMessageListType, A2AMessageType
+from ....utils.rls import restate_tenant
 from silvaengine_daemon.normalization import normalize_to_json
 from silvaengine_daemon.repositories.postgresql.base import normalize_row
 from ...postgresql.a2a_message import A2AMessageModel
@@ -43,6 +44,7 @@ class A2AMessagePGRepository(EntityRepository):
         message_id = keys.get("message_id")
         if not partition_key or not message_id:
             return None
+        restate_tenant(partition_key)
         session = Config.db_session
         row = (
             session.query(A2AMessageModel)
@@ -59,6 +61,7 @@ class A2AMessagePGRepository(EntityRepository):
         message_id = keys.get("message_id")
         if not partition_key or not message_id:
             return 0
+        restate_tenant(partition_key)
         session = Config.db_session
         return (
             session.query(A2AMessageModel)
@@ -73,6 +76,7 @@ class A2AMessagePGRepository(EntityRepository):
         """Return paginated a2a_message list matching the GraphQL connection shape."""
         session = Config.db_session
         partition_key = info.context.get("partition_key")
+        restate_tenant(partition_key)
 
         page_number = filters.get("page_number", 1)
         limit = filters.get("limit", 10)
@@ -124,6 +128,8 @@ class A2AMessagePGRepository(EntityRepository):
             message_id = str(uuid.uuid4())
             kwargs["message_id"] = message_id
 
+        restate_tenant(partition_key)
+
         try:
             row = (
                 session.query(A2AMessageModel)
@@ -149,6 +155,7 @@ class A2AMessagePGRepository(EntityRepository):
                 session.add(row)
 
             session.commit()
+            restate_tenant(partition_key)
             session.refresh(row)
             result = normalize_row(row)
 
@@ -194,6 +201,8 @@ class A2AMessagePGRepository(EntityRepository):
             "partition_key"
         )
         message_id = kwargs.get("message_id")
+
+        restate_tenant(partition_key)
 
         try:
             row = (
@@ -258,6 +267,8 @@ class A2AMessagePGRepository(EntityRepository):
         message_id = kwargs.get("message_id")
         if not message_id:
             return None
+
+        restate_tenant(partition_key)
 
         count = self.count(partition_key=partition_key, message_id=message_id)
         if count == 0:

@@ -25,6 +25,7 @@ from graphene import ResolveInfo
 
 from ....handlers.config import Config
 from ....types.a2a_task import A2ATaskListType, A2ATaskType
+from ....utils.rls import restate_tenant
 from silvaengine_daemon.normalization import normalize_to_json
 from silvaengine_daemon.repositories.postgresql.base import normalize_row
 from ...postgresql.a2a_task import A2ATaskModel
@@ -46,6 +47,7 @@ class A2ATaskPGRepository(EntityRepository):
         task_id = keys.get("task_id")
         if not partition_key or not task_id:
             return None
+        restate_tenant(partition_key)
         session = Config.db_session
         row = (
             session.query(A2ATaskModel)
@@ -62,6 +64,7 @@ class A2ATaskPGRepository(EntityRepository):
         task_id = keys.get("task_id")
         if not partition_key or not task_id:
             return 0
+        restate_tenant(partition_key)
         session = Config.db_session
         return (
             session.query(A2ATaskModel)
@@ -76,6 +79,7 @@ class A2ATaskPGRepository(EntityRepository):
         """Return paginated a2a_task list matching the GraphQL connection shape."""
         session = Config.db_session
         partition_key = info.context.get("partition_key")
+        restate_tenant(partition_key)
 
         page_number = filters.get("page_number", 1)
         limit = filters.get("limit", 10)
@@ -124,6 +128,13 @@ class A2ATaskPGRepository(EntityRepository):
             task_id = str(uuid.uuid4())
             kwargs["task_id"] = task_id
 
+        # DEF-A2A-RLS (2026-11-19): the GraphQL executor runs this resolver
+        # on a worker thread whose scoped session is a DIFFERENT session from
+        # the one the request thread armed, and the pool hands back a
+        # connection whose tenant was wiped on checkin. Re-state the tenant
+        # here so the INSERT/UPDATE is evaluated against THIS row's tenant.
+        restate_tenant(partition_key)
+
         try:
             row = (
                 session.query(A2ATaskModel)
@@ -160,6 +171,11 @@ class A2ATaskPGRepository(EntityRepository):
                 session.add(row)
 
             session.commit()
+            # DEF-A2A-RLS (2026-11-19): the commit returned the connection to
+            # the pool, where the checkin reset wiped the tenant. Re-arm it
+            # before reading the row back, or the refresh SELECT runs
+            # tenantless and the row is invisible under FORCE RLS.
+            restate_tenant(partition_key)
             session.refresh(row)
             result = normalize_row(row)
 
@@ -208,6 +224,8 @@ class A2ATaskPGRepository(EntityRepository):
             "partition_key"
         )
         task_id = kwargs.get("task_id")
+
+        restate_tenant(partition_key)
 
         try:
             row = (
@@ -272,6 +290,8 @@ class A2ATaskPGRepository(EntityRepository):
         task_id = kwargs.get("task_id")
         if not task_id:
             return None
+
+        restate_tenant(partition_key)
 
         count = self.count(partition_key=partition_key, task_id=task_id)
         if count == 0:

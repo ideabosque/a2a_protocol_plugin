@@ -726,8 +726,20 @@ class Config:
             echo=False,
         )
 
+        # DEF-A2A-RLS (2026-11-19): a pooled connection must never carry the
+        # previous request's tenant into the next one, so the checkin reset
+        # wipes ``app.tenant_id`` and every repository re-states its own.
+        from ..utils.rls import install_pool_reset
+
+        install_pool_reset(engine)
+
         cls.db_session = scoped_session(
-            sessionmaker(autocommit=False, autoflush=False, bind=engine)
+            sessionmaker(
+                autocommit=False,
+                autoflush=False,
+                bind=engine,
+                expire_on_commit=False,
+            )
         )
 
     @classmethod

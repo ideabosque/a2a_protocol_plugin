@@ -270,6 +270,21 @@ async def insert_a2a_task(
         data.get("data", {}).get("insertUpdateA2aTask", {}).get("a2aTask", {})
     )
 
+    # DEF-A2A-RLS (2026-11-19): the JSON scalar returns an already-parsed
+    # object on the PostgreSQL backend, so json.loads() on a dict raises
+    # "the JSON object must be str, bytes or bytearray, not dict" and the
+    # task save fails. Coerce both shapes.
+    def _as_dict(value):
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, (str, bytes)) and value:
+            try:
+                parsed = json.loads(value)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+        return {}
+
     # Normalize the response to match expected format
     return {
         "id": task.get("taskId"),
@@ -277,8 +292,8 @@ async def insert_a2a_task(
         "task_type": task.get("taskType"),
         "assigned_agent_id": task.get("assignedAgentId"),
         "priority": task.get("priority"),
-        "input_data": json.loads(task.get("inputData", "{}")),
-        "output_data": json.loads(task.get("outputData", "{}")),
+        "input_data": _as_dict(task.get("inputData")),
+        "output_data": _as_dict(task.get("outputData")),
         "created_at": task.get("createdAt"),
         "updated_at": task.get("updatedAt"),
     }

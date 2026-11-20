@@ -105,6 +105,7 @@ class BridgeResult:
     output_files: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    output_data: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -299,6 +300,15 @@ async def resolve_agent(
         if not metadata and Config.DB_BACKEND == "postgresql" and Config.db_session:
             try:
                 import json as _json2
+
+                # DEF-A2A-RLS (2026-11-19): this read runs on a thread whose
+                # pooled connection may have been reset on checkin, so the
+                # tenant has to be armed before the SELECT. Without it
+                # FORCE RLS matches nothing and the agent's handler metadata
+                # (module_name/class_name/agent_type) is silently lost.
+                from ..utils.rls import restate_tenant
+
+                restate_tenant(partition_key)
 
                 session = Config.db_session
                 from ..models.postgresql.a2a_agent import A2AAgentModel
@@ -603,6 +613,7 @@ def normalize_final_output(output: Any) -> BridgeResult:
         message_id = f"msg-{_uuid.uuid4().hex}"
         output_files = output.get("output_files") or output.get("outputFiles") or []
         metadata = output.get("metadata") or {}
+        output_data = output.get("output_data") or {}
         error = output.get("error")
         if isinstance(error, dict):
             error = error.get("message") or str(error)
@@ -613,6 +624,7 @@ def normalize_final_output(output: Any) -> BridgeResult:
             output_files=output_files if isinstance(output_files, list) else [],
             metadata=metadata if isinstance(metadata, dict) else {},
             error=error,
+            output_data=dict(output_data) if isinstance(output_data, dict) else {},
         )
 
     # Object with attributes
@@ -623,6 +635,7 @@ def normalize_final_output(output: Any) -> BridgeResult:
     message_id = f"msg-{_uuid.uuid4().hex}"
     output_files = getattr(output, "output_files", None) or getattr(output, "outputFiles", []) or []
     metadata = getattr(output, "metadata", None) or {}
+    output_data = getattr(output, "output_data", None) or {}
     error = getattr(output, "error", None)
     return BridgeResult(
         content=content or "",
@@ -631,6 +644,7 @@ def normalize_final_output(output: Any) -> BridgeResult:
         output_files=output_files if output_files is not None else [],
         metadata=metadata if metadata is not None else {},
         error=str(error) if error is not None else None,
+        output_data=dict(output_data) if isinstance(output_data, dict) else {},
     )
 
 
@@ -819,6 +833,10 @@ async def execute_ai_agent_non_streaming(
     # Transient handler context only; never persisted in messages/task metadata.
     context["_gateway_authorization"] = forwarded_authorization
     context["message_id"] = message_id
+    # The emitting task: a handler that publishes a structured result for a
+    # caller (a proposal, a decision request) must be able to name the task
+    # its own output is persisted on.
+    context["task_id"] = task_id
 
     # 5. Persist the user's message so conversation history includes it
     await _persist_user_message(
@@ -946,6 +964,7 @@ async def execute_ai_agent_streaming(
     _apply_thread_context(context, thread_uuid, run_uuid, context_id)
     # Transient handler context only; never persisted in messages/task metadata.
     context["_gateway_authorization"] = forwarded_authorization
+    context["task_id"] = task_id
 
     # 5. Persist the user's message so conversation history includes it
     await _persist_user_message(
@@ -1113,6 +1132,7 @@ async def execute_ai_agent_streaming(
         # before _run_llm records the return value — so the drain loop can exit
         # first. Join briefly so llm_output is populated before we read it.
         llm_thread.join(timeout=5)
+        final_output = normalize_final_output(llm_output)
         handler_metadata = llm_output.get("metadata")
         if not isinstance(handler_metadata, dict):
             handler_metadata = {}
@@ -1123,7 +1143,8 @@ async def execute_ai_agent_streaming(
         if canceled:
             state.error = None
             result = BridgeResult(content=final_content, role="agent", metadata={"canceled": True})
-        elif state.error:
+        elif state.error or final_output.error:
+            state.error = state.error or final_output.error
             result = BridgeResult(error=state.error)
         else:
             # Drained-stream state wins over the handler's closing metadata.
@@ -1131,6 +1152,7 @@ async def execute_ai_agent_streaming(
                 content=final_content,
                 role="agent",
                 metadata={**handler_metadata, **state.metadata},
+                output_data=final_output.output_data,
             )
             # Return the model's reasoning alongside (never inside) the answer.
             reasoning = "".join(state.reasoning_chunks)
@@ -1158,9 +1180,13 @@ async def execute_ai_agent_streaming(
         # EventQueue because on_message_send rejects TaskStatusUpdateEvent.
         # Stamp the reply with the conversation key so the client learns the
         # contextId to echo back on the next turn.
-        if final_content and not state.error:
+        if (final_content or result.output_data) and not state.error:
             await _emit_to_sdk(
-                event_queue, final_content, _logger, context_id=effective_thread_uuid
+                event_queue,
+                final_content,
+                _logger,
+                context_id=effective_thread_uuid,
+                output_data=result.output_data,
             )
 
         # Emit final status to SSE only (not SDK EventQueue)
@@ -1201,12 +1227,17 @@ async def _emit_to_sdk(
     text: str,
     logger: logging.Logger | None = None,
     context_id: str | None = None,
+    output_data: dict[str, Any] | None = None,
 ) -> None:
-    """Emit a text chunk into the SDK EventQueue."""
+    """Emit the final text and structured handler output in one SDK message."""
     try:
-        from .a2a_executor import _agent_text_message, _emit_event
+        from .a2a_executor import _agent_parts_message, _emit_event
 
-        msg = _agent_text_message(text, context_id=context_id)
+        msg = _agent_parts_message(
+            text=text,
+            data_parts=[output_data] if output_data else None,
+            context_id=context_id,
+        )
         await _emit_event(event_queue, msg)
     except Exception as e:
         if logger:

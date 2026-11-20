@@ -92,8 +92,14 @@ class A2ACore(Graphql):
             if isinstance(params["context"], dict):
                 params["context"]["partition_key"] = partition_key
 
-        # Execute GraphQL query/mutation
-        return self.execute(schema, **params)
+        # DEF-A2A-RLS (2026-11-20): run on a thread this call owns, so the
+        # session that executes the resolvers is the one armed and removed
+        # here (see run_tenant_scoped).
+        from ..utils.rls import run_tenant_scoped
+
+        return run_tenant_scoped(
+            partition_key, lambda: self.execute(schema, **params)
+        )
 
     # ------------------------------------------------------------------
     # Convenience methods for Phase 10 persistence
@@ -167,8 +173,6 @@ class A2ACore(Graphql):
         update (which passes only ``output_data``) would otherwise wipe the
         ``input_data`` written by the in-progress insert.
         """
-        from ..schema import Mutations, Query, type_class
-        schema = Schema(query=Query, mutation=Mutations, types=type_class())
         partition_key = kwargs.pop("partition_key", "")
         mutation = """
             mutation InsertUpdateA2aTask(
@@ -214,11 +218,10 @@ class A2ACore(Graphql):
             if value is not None:
                 variables[gql_key] = value
 
-        return self.execute(
-            schema,
+        return self.a2a_core_graphql(
+            partition_key=partition_key,
             query=mutation,
             variables=variables,
-            context={"partition_key": partition_key},
         )
 
     async def get_a2a_messages(self, **kwargs):
@@ -251,6 +254,13 @@ class A2ACore(Graphql):
             return {"items": []}
 
         from sqlalchemy import text
+
+        # DEF-A2A-RLS (2026-11-19): this read runs on the caller's thread,
+        # whose pooled connection may have been reset on checkin. Arm the
+        # tenant before the SELECT so FORCE RLS evaluates this partition.
+        from ..utils.rls import restate_tenant
+
+        restate_tenant(partition_key)
 
         try:
             # Phase 12: direct query on a2a_messages by context_id.

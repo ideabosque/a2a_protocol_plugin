@@ -19,6 +19,7 @@ from graphene import ResolveInfo
 
 from ....handlers.config import Config
 from ....types.a2a_agent import A2AAgentListType, A2AAgentType
+from ....utils.rls import restate_tenant
 from silvaengine_daemon.normalization import normalize_to_json
 from silvaengine_daemon.repositories.postgresql.base import normalize_row
 from ...postgresql.a2a_agent import A2AAgentModel
@@ -37,6 +38,7 @@ class A2AAgentPGRepository(EntityRepository):
         agent_id = keys.get("agent_id")
         if not partition_key or not agent_id:
             return None
+        restate_tenant(partition_key)
         session = Config.db_session
         row = (
             session.query(A2AAgentModel)
@@ -53,6 +55,7 @@ class A2AAgentPGRepository(EntityRepository):
         agent_id = keys.get("agent_id")
         if not partition_key or not agent_id:
             return 0
+        restate_tenant(partition_key)
         session = Config.db_session
         return (
             session.query(A2AAgentModel)
@@ -67,6 +70,7 @@ class A2AAgentPGRepository(EntityRepository):
         """Return paginated a2a_agent list matching the GraphQL connection shape."""
         session = Config.db_session
         partition_key = info.context.get("partition_key")
+        restate_tenant(partition_key)
 
         page_number = filters.get("page_number", 1)
         limit = filters.get("limit", 10)
@@ -109,6 +113,8 @@ class A2AAgentPGRepository(EntityRepository):
             agent_id = str(uuid.uuid4())
             kwargs["agent_id"] = agent_id
 
+        restate_tenant(partition_key)
+
         try:
             row = (
                 session.query(A2AAgentModel)
@@ -150,6 +156,7 @@ class A2AAgentPGRepository(EntityRepository):
                 session.add(row)
 
             session.commit()
+            restate_tenant(partition_key)
             session.refresh(row)
             result = normalize_row(row)
 
@@ -198,6 +205,8 @@ class A2AAgentPGRepository(EntityRepository):
             "partition_key"
         )
         agent_id = kwargs.get("agent_id")
+
+        restate_tenant(partition_key)
 
         try:
             row = (
@@ -262,6 +271,8 @@ class A2AAgentPGRepository(EntityRepository):
         agent_id = kwargs.get("agent_id")
         if not agent_id:
             return None
+
+        restate_tenant(partition_key)
 
         count = self.count(partition_key=partition_key, agent_id=agent_id)
         if count == 0:

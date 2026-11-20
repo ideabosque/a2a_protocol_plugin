@@ -122,13 +122,14 @@ class A2ADaemonEngine(Graphql):
         partition_key = params.get("partition_key") or params.get("context", {}).get(
             "partition_key"
         )
-        if partition_key and Config.DB_BACKEND == "postgresql":
-            Config._set_rls_context(partition_key)
-        try:
-            return self.execute(self.__class__.build_graphql_schema(), **params)
-        finally:
-            if Config.DB_BACKEND == "postgresql" and Config.db_session:
-                Config.db_session.remove()
+        # DEF-A2A-RLS (2026-11-20): arm and release the session on the thread
+        # that actually runs the resolvers (see run_tenant_scoped).
+        from .utils.rls import run_tenant_scoped
+
+        schema = self.__class__.build_graphql_schema()
+        return run_tenant_scoped(
+            partition_key, lambda: self.execute(schema, **params)
+        )
 
     def a2a(self, **params: Dict[str, Any]) -> Any:
         """Serverless A2A JSON-RPC protocol handler."""
