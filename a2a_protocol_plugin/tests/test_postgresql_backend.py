@@ -28,6 +28,7 @@ pytestmark = pytest.mark.skipif(
 from sqlalchemy import text  # noqa: E402
 
 from a2a_protocol_plugin.handlers.config import Config  # noqa: E402
+from a2a_protocol_plugin.models.repositories import register_a2a_repos
 from silvaengine_daemon.repositories import (  # noqa: E402
     clear_registry,
     get_repo,
@@ -82,6 +83,10 @@ def db_session():
         }
     )
     clear_registry()
+    # clear_registry() resets resolved instances but keeps entity specs;
+    # register_a2a_repos() is idempotent and re-arms the backend resolver
+    # (Config.DB_BACKEND, set above) after a previous clear.
+    register_a2a_repos()
     yield Config.db_session
     try:
         Config.db_session.remove()
@@ -103,6 +108,7 @@ def clean_repos(db_session):
     A 10s statement timeout surfaces any lock wait instead of hanging.
     """
     clear_registry()
+    register_a2a_repos()
     from sqlalchemy import create_engine as _ce
     eng = _ce(_pg_url(), pool_pre_ping=True, isolation_level="AUTOCOMMIT")
     with eng.connect() as c:

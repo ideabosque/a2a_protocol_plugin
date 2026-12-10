@@ -272,9 +272,15 @@ class ContinuationPoller:
         payload: dict[str, Any],
         backend_task_id: str,
     ) -> None:
-        """Idempotent terminal write onto the public task row + map row."""
-        from .conversation_map import _set_rls
+        """Idempotent terminal write onto the public task row + map row.
 
+        Attribution note (plan §4): this is a task UPDATE on an existing
+        WORKING row — the repository preserves its stored actor_id. The
+        poller performs no task INSERTs (the row was created and attributed
+        by the banyanos submission map), so no actor needs fetching here.
+        """
+
+        from .conversation_map import _set_rls
         repo = default_setting_repo()
         try:
             if repo is not None:

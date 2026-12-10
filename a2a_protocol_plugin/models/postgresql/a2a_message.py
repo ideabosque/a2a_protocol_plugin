@@ -43,6 +43,7 @@ class A2AMessageModel(Base):
     role = Column(String, nullable=True)  # A2A role: user, agent
     payload = Column(JSONB, nullable=True)
     status = Column(String, nullable=True)  # sent, delivered, acknowledged, failed
+    actor_id = Column(String(255), nullable=True)  # Trusted gateway actor attribution
 
     # Timestamps
     created_at = Column(
@@ -61,6 +62,13 @@ class A2AMessageModel(Base):
             "idx_a2a_messages_partition_status",
             "partition_key",
             "status",
+        ),
+        # Authorized transcript index (partition + actor + context)
+        Index(
+            "idx_a2a_messages_partition_actor_context",
+            "partition_key",
+            "actor_id",
+            "context_id",
         ),
         # Conversation history index: partition + context_id for get_a2a_messages
         Index(

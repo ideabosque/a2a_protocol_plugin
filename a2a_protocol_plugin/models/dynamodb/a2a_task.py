@@ -69,6 +69,7 @@ class A2ATaskModel(BaseModel):
     part_id = UnicodeAttribute()
     task_type = UnicodeAttribute()
     assigned_agent_id = UnicodeAttribute(null=True)
+    actor_id = UnicodeAttribute(null=True)  # Trusted gateway actor attribution
     status = UnicodeAttribute()  # A2A task state, stored as SCREAMING_SNAKE_CASE
     priority = UnicodeAttribute()  # low, medium, high, critical
     input_data = MapAttribute(null=True)
@@ -218,6 +219,12 @@ def resolve_a2a_task_list(info: ResolveInfo, **kwargs: dict[str, Any]) -> Any:
     return inquiry_funct, count_funct, args
 
 
+def normalize_actor_id(context: Any) -> str | None:
+    """Normalize the trusted gateway actor identity (absent/empty -> None)."""
+    value = context.get("_gateway_actor_id") if context else None
+    return str(value).strip() or None
+
+
 @insert_update_decorator(
     keys={
         "hash_key": "partition_key",
@@ -251,6 +258,8 @@ def insert_update_a2a_task(info: ResolveInfo, **kwargs: dict[str, Any]) -> None:
             "priority": kwargs.get("priority", "medium"),
             "input_data": kwargs.get("input_data", {}),
             "output_data": kwargs.get("output_data", {}),
+            # Attribution from trusted gateway context; never from kwargs
+            "actor_id": normalize_actor_id(info.context),
             "updated_by": kwargs.get("updated_by", "system"),
             "created_at": now,
             "updated_at": now,

@@ -58,6 +58,7 @@ class A2AMessageModel(BaseModel):
     task_id = UnicodeAttribute()
     context_id = UnicodeAttribute(null=True)  # A2A protocol contextId
     role = UnicodeAttribute(null=True)  # A2A role: user, agent
+    actor_id = UnicodeAttribute(null=True)  # Trusted gateway actor attribution
     payload = MapAttribute()
     status = UnicodeAttribute()  # sent, delivered, acknowledged, failed
     created_at = UTCDateTimeAttribute()
@@ -202,6 +203,12 @@ def resolve_a2a_message_list(info: ResolveInfo, **kwargs: dict[str, Any]) -> Any
     return inquiry_funct, count_funct, args
 
 
+def normalize_actor_id(context: Any) -> str | None:
+    """Normalize the trusted gateway actor identity (absent/empty -> None)."""
+    value = context.get("_gateway_actor_id") if context else None
+    return str(value).strip() or None
+
+
 @insert_update_decorator(
     keys={
         "hash_key": "partition_key",
@@ -235,6 +242,8 @@ def insert_update_a2a_message(info: ResolveInfo, **kwargs: dict[str, Any]) -> No
             "context_id": kwargs.get("context_id"),
             "role": kwargs.get("role"),
             "payload": kwargs.get("payload", {}),
+            # Attribution from trusted gateway context; never from kwargs
+            "actor_id": normalize_actor_id(info.context),
             "status": kwargs.get("status", "sent"),
             "created_at": pendulum.now("UTC"),
         }

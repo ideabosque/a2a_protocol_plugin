@@ -8,6 +8,7 @@ from silvaengine_utility.graphql import JSON
 
 class A2AMessageType(ObjectType):
     partition_key = String()
+    actor_id = String()
     message_id = String()
     endpoint_id = String()
     part_id = String()

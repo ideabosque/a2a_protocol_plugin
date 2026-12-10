@@ -94,8 +94,11 @@ class A2AServerCallContextBuilder(DefaultServerCallContextBuilder):
     """
 
     def build(self, request: Any) -> Any:
+        # Attribution note (plan §4/§8): this Starlette/SDK path has no
+        # trusted gateway user context (headers are dispatch metadata, not
+        # identity), so actor attribution is intentionally unavailable here
+        # — records written through this builder stay unattributed.
         context = super().build(request)
-
         headers = context.state.get("headers", {})
         partition_key = headers.get("x-partition-key") or headers.get("part-id")
         if partition_key:
@@ -108,7 +111,10 @@ class A2AServerCallContextBuilder(DefaultServerCallContextBuilder):
         return context
 
     def build_from_body(self, request: Any, body: Any) -> Any:
-        """Build context from an already parsed JSON-RPC request body."""
+        # Attribution note (same as ``build``): the Starlette/SDK path has no
+        # trusted gateway user context, so actor attribution is intentionally
+        # unavailable here — records written through this builder stay
+        # unattributed.
         context = super().build(request)
 
         headers = context.state.get("headers", {})

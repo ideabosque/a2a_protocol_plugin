@@ -47,6 +47,7 @@ class A2ATaskModel(Base):
     input_data = Column(JSONB, nullable=True)
     output_data = Column(JSONB, nullable=True)
     updated_by = Column(String(64), nullable=True)
+    actor_id = Column(String(255), nullable=True)  # Trusted gateway actor attribution
 
     # Timestamps (legacy fields)
     created_at = Column(
@@ -81,6 +82,13 @@ class A2ATaskModel(Base):
             "idx_a2a_tasks_partition_priority",
             "partition_key",
             "priority",
+        ),
+        # Conversation discovery index for list_conversations_by_actor
+        Index(
+            "idx_a2a_tasks_partition_actor_created",
+            "partition_key",
+            "actor_id",
+            "created_at",
         ),
     )
 

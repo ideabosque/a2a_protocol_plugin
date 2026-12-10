@@ -703,12 +703,16 @@ async def _persist_thread_run_message(
     metadata: dict[str, Any] | None = None,
     logger: logging.Logger | None = None,
     task_id: str | None = None,
+    actor_id: str | None = None,
 ) -> None:
     """Persist the agent's response message via Config.a2a_core.
 
     Uses ``context_id`` (aliased from ``thread_uuid``) so messages are grouped
     by A2A protocol conversation. The user message is persisted separately by
     ``_persist_user_message`` before the handler call.
+
+    ``actor_id`` (plan §4) is the trusted gateway actor attributed on the
+    INSERT; None leaves the row unattributed (legacy flows).
     """
     if not Config.a2a_core:
         return
@@ -727,6 +731,7 @@ async def _persist_thread_run_message(
                 context_id=thread_uuid,
                 task_id=task_id,
                 updated_by="a2a_daemon",
+                actor_id=actor_id,
             )
     except Exception as e:
         if _logger:
@@ -739,6 +744,7 @@ async def _persist_user_message(
     user_query: str,
     task_id: str | None = None,
     logger: logging.Logger | None = None,
+    actor_id: str | None = None,
 ) -> None:
     """Persist the user's message so conversation history includes it.
 
@@ -762,6 +768,7 @@ async def _persist_user_message(
                 context_id=thread_uuid,
                 task_id=task_id,
                 updated_by="a2a_daemon",
+                actor_id=actor_id,
             )
     except Exception as e:
         if _logger:
@@ -785,6 +792,7 @@ async def execute_ai_agent_non_streaming(
     show_reasoning: Any = None,
     forwarded_authorization: str | None = None,
     message_id: str | None = None,
+    actor_id: str | None = None,
 ) -> BridgeResult:
     """
     Full non-streaming lifecycle: resolve agent, load handler, build messages,
@@ -832,6 +840,7 @@ async def execute_ai_agent_non_streaming(
     _apply_thread_context(context, thread_uuid, run_uuid, context_id)
     # Transient handler context only; never persisted in messages/task metadata.
     context["_gateway_authorization"] = forwarded_authorization
+    context["_gateway_actor_id"] = actor_id
     context["message_id"] = message_id
     # The emitting task: a handler that publishes a structured result for a
     # caller (a proposal, a decision request) must be able to name the task
@@ -845,6 +854,7 @@ async def execute_ai_agent_non_streaming(
         user_query=user_query,
         task_id=task_id,
         logger=_logger,
+        actor_id=actor_id,
     )
 
     # 6. Invoke handler
@@ -884,6 +894,7 @@ async def execute_ai_agent_non_streaming(
         metadata=result.metadata,
         logger=_logger,
         task_id=task_id,
+        actor_id=actor_id,
     )
 
     return result
@@ -909,6 +920,7 @@ async def execute_ai_agent_streaming(
     context_id: str | None = None,
     show_reasoning: Any = None,
     forwarded_authorization: str | None = None,
+    actor_id: str | None = None,
 ) -> BridgeResult:
     """
     Full streaming lifecycle with dual-path emission.
@@ -964,6 +976,7 @@ async def execute_ai_agent_streaming(
     _apply_thread_context(context, thread_uuid, run_uuid, context_id)
     # Transient handler context only; never persisted in messages/task metadata.
     context["_gateway_authorization"] = forwarded_authorization
+    context["_gateway_actor_id"] = actor_id
     context["task_id"] = task_id
 
     # 5. Persist the user's message so conversation history includes it
@@ -973,6 +986,7 @@ async def execute_ai_agent_streaming(
         user_query=user_query,
         task_id=task_id,
         logger=_logger,
+        actor_id=actor_id,
     )
 
     # 6. Prepare streaming primitives
@@ -1207,6 +1221,7 @@ async def execute_ai_agent_streaming(
             metadata=result.metadata,
             logger=_logger,
             task_id=task_id,
+            actor_id=actor_id,
         )
 
         return result

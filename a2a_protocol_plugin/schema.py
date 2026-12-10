@@ -15,9 +15,17 @@ from .queries.a2a_agent import resolve_a2a_agent, resolve_a2a_agent_list
 from .queries.a2a_message import resolve_a2a_message, resolve_a2a_message_list
 from .queries.a2a_setting import resolve_a2a_setting, resolve_a2a_setting_list
 from .queries.a2a_task import resolve_a2a_task, resolve_a2a_task_list
+from .queries.a2a_actor_conversation import (
+    resolve_a2a_actor_conversation_messages,
+    resolve_a2a_actor_conversations,
+)
 from .types.a2a_agent import A2AAgentListType, A2AAgentType
 from .types.a2a_message import A2AMessageListType, A2AMessageType
 from .types.a2a_setting import A2ASettingListType, A2ASettingType
+from .types.a2a_actor_conversation import (
+    A2AActorConversationList,
+    A2AActorConversationMessageList,
+)
 from .types.a2a_task import A2ATaskListType, A2ATaskType
 
 
@@ -28,7 +36,8 @@ def type_class():
         A2ATaskType,
         A2ATaskListType,
         A2AMessageType,
-        A2AMessageListType,
+        A2AActorConversationList,
+        A2AActorConversationMessageList,
         A2ASettingType,
         A2ASettingListType,
     ]
@@ -92,6 +101,19 @@ class Query(ObjectType):
         setting_id=String(required=False),
     )
 
+    a2a_actor_conversations = Field(
+        A2AActorConversationList,
+        page_number=Int(required=False),
+        limit=Int(required=False),
+    )
+
+    a2a_actor_conversation_messages = Field(
+        A2AActorConversationMessageList,
+        context_id=String(required=True),
+        page_number=Int(required=False),
+        limit=Int(required=False),
+    )
+
     def resolve_ping(self, info: ResolveInfo) -> str:
         return f"Hello at {time.strftime('%X')}!!"
 
@@ -134,6 +156,16 @@ class Query(ObjectType):
         self, info: ResolveInfo, **kwargs: dict[str, Any]
     ) -> A2ASettingListType:
         return resolve_a2a_setting_list(info, **kwargs)
+
+    def resolve_a2a_actor_conversations(
+        self, info: ResolveInfo, **kwargs: dict[str, Any]
+    ) -> A2AActorConversationList:
+        return resolve_a2a_actor_conversations(info, **kwargs)
+
+    def resolve_a2a_actor_conversation_messages(
+        self, info: ResolveInfo, **kwargs: dict[str, Any]
+    ) -> A2AActorConversationMessageList:
+        return resolve_a2a_actor_conversation_messages(info, **kwargs)
 
 
 class Mutations(ObjectType):

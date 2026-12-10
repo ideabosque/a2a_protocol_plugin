@@ -15,6 +15,32 @@ from silvaengine_utility.graphql import Graphql
 
 __author__ = "SilvaEngine Team"
 
+_ACTOR_OVERRIDE_ABSENT = object()
+
+
+def _resolve_actor_id(trusted_context: dict | None) -> str:
+    """Resolve the trusted gateway actor id from the gateway context dict.
+
+    Precedence: ``user.user_id`` -> ``user.sub`` -> top-level ``user_id`` ->
+    top-level ``sub`` of ``trusted_context``. Only the trusted gateway
+    context (``params["context"]``) may originate identity: a non-dict
+    ``user`` (plain string) contributes nothing, and request metadata or
+    GraphQL arguments are never consulted (plan §2). The result is a
+    normalized opaque string — "" when nothing is present.
+    """
+    context = trusted_context if isinstance(trusted_context, dict) else {}
+    user = context.get("user")
+    user = user if isinstance(user, dict) else {}
+    for value in (
+        user.get("user_id"),
+        user.get("sub"),
+        context.get("user_id"),
+        context.get("sub"),
+    ):
+        if value:
+            return str(value).strip()
+    return ""
+
 
 class A2ACore(Graphql):
     """
@@ -26,6 +52,7 @@ class A2ACore(Graphql):
     Note: partition_key should already be assembled by caller (main.py or a2a_app.py).
     This class only executes GraphQL operations - it does not assemble partition_key.
     """
+
 
     def __init__(self, logger: logging.Logger, **setting: dict[str, Any]) -> None:
         """
@@ -69,6 +96,16 @@ class A2ACore(Graphql):
                 - partition_key: Pre-assembled composite key
                 - endpoint_id: Platform partition
                 - part_id: Business partition (optional)
+                - context: Trusted gateway context dict (tenant, user, ...)
+
+        Trusted actor attribution rule (plan §4): an optional
+        ``_gateway_actor_id`` kwarg, when present, wins as-is — non-empty
+        sets attribution, empty/None forces an unattributed write for
+        internal callers holding a ServerCallContext-derived identity.
+        When absent, the actor is derived from ``params["context"]`` via
+        ``_resolve_actor_id``. In both cases the value is reasserted into
+        the context dict AFTER all untrusted metadata merges (mirroring
+        the DEF-BANYAN-001 pattern), so client-supplied values cannot win.
 
         Returns:
             GraphQL execution result
@@ -86,11 +123,21 @@ class A2ACore(Graphql):
         # Ensure partition_key is available in the GraphQL context dict
         # so PG repos can access it via info.context.get("partition_key").
         partition_key = params.get("partition_key")
-        if partition_key:
-            if params.get("context") is None:
-                params["context"] = {}
-            if isinstance(params["context"], dict):
+        # Trusted actor: resolve BEFORE mutating params["context"], then
+        # reassert after any merge (see docstring for the override rule).
+        actor_override = params.pop("_gateway_actor_id", _ACTOR_OVERRIDE_ABSENT)
+        if actor_override is _ACTOR_OVERRIDE_ABSENT:
+            actor_value = _resolve_actor_id(params.get("context"))
+        else:
+            actor_value = actor_override
+        if params.get("context") is None:
+            params["context"] = {}
+        if isinstance(params["context"], dict):
+            if partition_key:
                 params["context"]["partition_key"] = partition_key
+            # Empty/None overrides stay None (forces unattributed writes).
+            normalized = str(actor_value).strip() if actor_value else None
+            params["context"]["_gateway_actor_id"] = normalized or None
 
         # DEF-A2A-RLS (2026-11-20): run on a thread this call owns, so the
         # session that executes the resolvers is the one armed and removed
@@ -109,10 +156,18 @@ class A2ACore(Graphql):
         """Insert/update an A2A message directly via the PG repository.
 
         Bypasses Graphql.execute to avoid event loop and JSON scalar issues.
+
+        Trusted ``actor_id`` kwarg (plan §4): normalized (strip, ""/None ->
+        None) and placed in the repo context as ``_gateway_actor_id`` so the
+        repository attributes the message on INSERT. Callers that omit it
+        produce unattributed (legacy) rows.
         """
         from silvaengine_daemon.repositories import get_repo
 
         partition_key = kwargs.pop("partition_key", "")
+        actor_id = kwargs.pop("actor_id", None)
+        actor_id = (str(actor_id).strip() if actor_id is not None else "") \
+            or None
         endpoint_id, _, part_id = partition_key.partition("#")
         role = kwargs.get("role", "agent")
 
@@ -136,6 +191,7 @@ class A2ACore(Graphql):
         info = _FakeInfo({
             "partition_key": partition_key,
             "logger": self.logger,
+            "_gateway_actor_id": actor_id,
         })
 
         try:
@@ -168,12 +224,15 @@ class A2ACore(Graphql):
         earlier silvaengine_utility JSON scalar bug only affects *output*
         serialization, and this mutation selects nothing but ``taskId``.
 
-        A JSON variable is only included when the caller supplied it: sending
-        an explicit null would set the column to NULL, so the completion
-        update (which passes only ``output_data``) would otherwise wipe the
-        ``input_data`` written by the in-progress insert.
+        An optional trusted ``actor_id`` (plan §4) is forwarded as the
+        ``_gateway_actor_id`` override for first-creation attribution; pass
+        it ONLY on insert-meaning-creation call sites. Updates must omit it
+        — the repository preserves the stored attribution on update paths.
         """
         partition_key = kwargs.pop("partition_key", "")
+        actor_id = kwargs.pop("actor_id", None)
+        actor_id = (str(actor_id).strip() if actor_id is not None else "") \
+            or None
         mutation = """
             mutation InsertUpdateA2aTask(
                 $endpointId: String!, $partId: String!,
@@ -222,6 +281,7 @@ class A2ACore(Graphql):
             partition_key=partition_key,
             query=mutation,
             variables=variables,
+            _gateway_actor_id=actor_id,
         )
 
     async def get_a2a_messages(self, **kwargs):
