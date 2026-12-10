@@ -227,7 +227,8 @@ class DynamoDBA2ATaskStore(TaskStore):
         Args:
             task: Task object to save
             context: Optional server call context (carries the per-request
-                partition_key in state["partition_key"])
+                partition_key in state["partition_key"] and, when present,
+                the trusted gateway actor in state["_gateway_actor_id"])
         """
         from .a2a_utility import get_a2a_task, insert_a2a_task, update_a2a_task
 
@@ -240,13 +241,24 @@ class DynamoDBA2ATaskStore(TaskStore):
             # Convert Task object to dict for DynamoDB
             task_dict = self._task_to_dict(task)
 
+            # Attribution (plan §4): read the trusted actor from
+            # ServerCallContext.state and persist it on the INSERT only.
+            # Updates must NOT forward it — the repository preserves the
+            # stored attribution on subsequent SDK saves.
+            actor = None
+            if context is not None:
+                state = getattr(context, "state", None)
+                if isinstance(state, dict):
+                    actor = str(state.get("_gateway_actor_id") or "").strip() \
+                        or None
+
             # Check if task exists
             existing = await get_a2a_task(
                 partition_key=partition_key, task_id=task_id
             )
 
             if existing:
-                # Update existing task
+                # Update existing task (stored attribution is preserved)
                 await update_a2a_task(
                     partition_key=partition_key,
                     task_id=task_id,
@@ -255,7 +267,9 @@ class DynamoDBA2ATaskStore(TaskStore):
             else:
                 # Create new task
                 await insert_a2a_task(
-                    partition_key=partition_key, task_data=task_dict
+                    partition_key=partition_key,
+                    task_data=task_dict,
+                    actor_id=actor,
                 )
 
                 # Initialize bounded event cache for new task

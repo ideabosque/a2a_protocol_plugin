@@ -11,6 +11,28 @@ from copy import deepcopy
 from typing import Any
 from uuid import uuid4
 
+__author__ = "SilvaEngine Team"
+
+
+class A2APermissionDeniedError(Exception):
+    """Continuation-ownership denial (plan §2/§5).
+
+    Raised/returned when a request tries to continue a conversation whose
+    attributed actor set excludes the authenticated requester. The A2A SDK
+    reserves -32001..-32003 (task-not-found, task-not-cancelable,
+    push-not-supported); -32004 is chosen as the permission-denied code.
+    """
+
+
+A2A_PERMISSION_DENIED_ERROR_CODE = -32004
+
+# Mirror of the SDK's a2a.utils.errors.JSON_RPC_ERROR_CODE_MAP for error
+# types this plugin raises itself.
+A2A_JSON_RPC_ERROR_CODE_MAP = {
+    A2APermissionDeniedError: A2A_PERMISSION_DENIED_ERROR_CODE,
+}
+
+
 try:
     from google.protobuf.json_format import MessageToDict, ParseDict
     from google.protobuf.message import Message as ProtobufMessage

@@ -174,7 +174,7 @@ def get_a2a_configuration_with_retry(
 
 
 async def insert_a2a_task(
-    partition_key: str, task_data: dict[str, Any]
+    partition_key: str, task_data: dict[str, Any], actor_id: str | None = None
 ) -> dict[str, Any]:
     """
     Create a new A2A task in DynamoDB.
@@ -184,6 +184,8 @@ async def insert_a2a_task(
     Args:
         partition_key: Composite partition key (endpoint_id#part_id)
         task_data: Task data including id, status, type, etc.
+        actor_id: Trusted gateway actor attributed on INSERT (plan §4);
+            None inserts an unattributed (legacy) row.
 
     Returns:
         Created task data
@@ -258,7 +260,10 @@ async def insert_a2a_task(
     }
 
     result = Config.a2a_core.a2a_core_graphql(
-        partition_key=partition_key, query=mutation, variables=variables
+        partition_key=partition_key,
+        query=mutation,
+        variables=variables,
+        _gateway_actor_id=(str(actor_id).strip() if actor_id else None),
     )
 
     data = Serializer.json_loads(result.get("body", result))
@@ -397,7 +402,8 @@ async def get_a2a_task(partition_key: str, task_id: str) -> dict[str, Any]:
 
 
 async def update_a2a_task(
-    partition_key: str, task_id: str, task_data: dict[str, Any]
+    partition_key: str, task_id: str, task_data: dict[str, Any],
+    actor_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Update an A2A task in DynamoDB.
@@ -408,11 +414,16 @@ async def update_a2a_task(
         partition_key: Composite partition key
         task_id: Task identifier
         task_data: Updated task fields
-
+        actor_id: Accepted for call-signature symmetry but deliberately NOT
+            forwarded: the repository preserves the stored attribution on
+            updates, and an update with no matching row must not claim
+            attribution (plan §4).
     Returns:
         Updated task data
     """
 
+    # The repository preserves the stored actor_id on update paths; nothing
+    # here may forward a trusted actor (plan §4 immutability rule).
     # Split partition_key
     parts = partition_key.split("#")
     endpoint_id = parts[0]

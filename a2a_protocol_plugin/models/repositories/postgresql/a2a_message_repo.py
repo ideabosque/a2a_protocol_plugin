@@ -31,6 +31,15 @@ from silvaengine_daemon.repositories.base import EntityRepository
 
 _DELIVERY_STATUSES = {"delivered", "acknowledged"}
 
+_MAX_ACTOR_PAGE_LIMIT = 50
+
+
+def _normalized_actor_id(info: ResolveInfo) -> Optional[str]:
+    """Normalize the trusted gateway actor identity (absent/empty -> None)."""
+    context = info.context if info is not None else None
+    value = context.get("_gateway_actor_id") if context else None
+    return str(value).strip() or None
+
 
 class A2AMessagePGRepository(EntityRepository):
     """PostgreSQL repository for A2AMessage entity."""
@@ -188,11 +197,66 @@ class A2AMessagePGRepository(EntityRepository):
             "role": kwargs.get("role"),
             "payload": kwargs.get("payload", {}),
             "status": kwargs.get("status", "sent"),
+            # Attribution from trusted gateway context; never from kwargs
+            "actor_id": str(_normalized_actor_id(info) or "")[:255] or None,
             "created_at": pendulum.now("UTC"),
         }
         if str(cols["status"]).lower() in _DELIVERY_STATUSES:
             cols["delivered_at"] = pendulum.now("UTC")
         return A2AMessageModel(**cols)
+
+    def get_messages_by_actor_and_context(
+        self,
+        info: ResolveInfo,
+        actor_id: Any,
+        context_id: Any,
+        page_number: int = 1,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        """Authorized transcript: partition + actor + context, created_at ASC."""
+        session = Config.db_session
+        partition_key = info.context.get("partition_key") if info else None
+        actor_id = str(actor_id).strip() if actor_id else ""
+        context_id = str(context_id).strip() if context_id else ""
+        if not partition_key or not str(partition_key).strip() or not actor_id:
+            raise ValueError(
+                "get_messages_by_actor_and_context requires partition_key and actor_id"
+            )
+        if not context_id:
+            raise ValueError("get_messages_by_actor_and_context requires context_id")
+
+        try:
+            page_number = max(int(page_number or 1), 1)
+            limit = min(max(int(limit or 50), 1), _MAX_ACTOR_PAGE_LIMIT)
+        except (TypeError, ValueError):
+            raise ValueError("page_number and limit must be integers")
+
+        restate_tenant(partition_key)
+        try:
+            query = session.query(A2AMessageModel).filter(
+                A2AMessageModel.partition_key == partition_key,
+                A2AMessageModel.actor_id == actor_id,
+                A2AMessageModel.context_id == context_id,
+            )
+            total = query.count()
+            rows = (
+                query.order_by(
+                    A2AMessageModel.created_at.asc(),
+                    A2AMessageModel.message_id.asc(),
+                )
+                .offset((page_number - 1) * limit)
+                .limit(limit)
+                .all()
+            )
+            items = [normalize_row(row) for row in rows]
+            return {
+                "total": total,
+                "page_number": page_number,
+                "limit": limit,
+                "items": items,
+            }
+        finally:
+            Config.db_session.remove()
 
     def delete(self, info: ResolveInfo, **kwargs: Any) -> bool:
         session = Config.db_session

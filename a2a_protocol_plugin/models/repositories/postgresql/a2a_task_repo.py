@@ -22,6 +22,7 @@ from typing import Any, Dict, Optional
 
 import pendulum
 from graphene import ResolveInfo
+from sqlalchemy import func, distinct
 
 from ....handlers.config import Config
 from ....types.a2a_task import A2ATaskListType, A2ATaskType
@@ -33,6 +34,21 @@ from silvaengine_daemon.repositories.base import EntityRepository
 
 
 _TERMINAL_STATUSES = {"COMPLETED", "FAILED", "CANCELED", "REJECTED"}
+
+_MAX_ACTOR_PAGE_LIMIT = 50
+
+
+def _normalized_actor_id(info: ResolveInfo) -> Optional[str]:
+    """Normalize the trusted gateway actor identity (absent/empty -> None)."""
+    context = info.context if info is not None else None
+    value = context.get("_gateway_actor_id") if context else None
+    return str(value).strip() or None
+
+
+def _truncated(value: Any, max_length: int = 255) -> Optional[str]:
+    if value is None:
+        return None
+    return str(value).strip()[:max_length] or None
 
 
 class A2ATaskPGRepository(EntityRepository):
@@ -214,8 +230,118 @@ class A2ATaskPGRepository(EntityRepository):
             "context_id": kwargs.get("context_id"),
             "created_at_sdk": now,
             "last_modified": now,
+            # Attribution from trusted gateway context; never from kwargs
+            "actor_id": _truncated(_normalized_actor_id(info)),
         }
         return A2ATaskModel(**cols)
+
+    def list_conversations_by_actor(
+        self, info: ResolveInfo, actor_id: Any, page_number: int = 1, limit: int = 10
+    ) -> Dict[str, Any]:
+        """Group attributed tasks by context_id and paginate the conversations."""
+        session = Config.db_session
+        partition_key = info.context.get("partition_key") if info else None
+        actor_id = str(actor_id).strip() if actor_id else ""
+        if not partition_key or not str(partition_key).strip() or not actor_id:
+            raise ValueError(
+                "list_conversations_by_actor requires partition_key and actor_id"
+            )
+
+        try:
+            page_number = max(int(page_number or 1), 1)
+            limit = min(max(int(limit or 10), 1), _MAX_ACTOR_PAGE_LIMIT)
+        except (TypeError, ValueError):
+            raise ValueError("page_number and limit must be integers")
+
+        restate_tenant(partition_key)
+        try:
+            ranked = (
+                session.query(
+                    A2ATaskModel.context_id.label("context_id"),
+                    A2ATaskModel.status.label("last_status"),
+                    A2ATaskModel.created_at.label("last_task_at"),
+                    func.count()
+                    .over(partition_by=A2ATaskModel.context_id)
+                    .label("task_count"),
+                    func.row_number()
+                    .over(
+                        partition_by=A2ATaskModel.context_id,
+                        order_by=[
+                            A2ATaskModel.created_at.desc(),
+                            A2ATaskModel.task_id.desc(),
+                        ],
+                    )
+                    .label("rn"),
+                )
+                .filter(
+                    A2ATaskModel.partition_key == partition_key,
+                    A2ATaskModel.actor_id == actor_id,
+                    A2ATaskModel.context_id.isnot(None),
+                    A2ATaskModel.context_id != "",
+                )
+                .subquery()
+            )
+            total = (
+                session.query(func.count())
+                .select_from(ranked)
+                .filter(ranked.c.rn == 1)
+                .scalar()
+            ) or 0
+            rows = (
+                session.query(
+                    ranked.c.context_id,
+                    ranked.c.last_task_at,
+                    ranked.c.task_count,
+                    ranked.c.last_status,
+                )
+                .filter(ranked.c.rn == 1)
+                .order_by(ranked.c.last_task_at.desc(), ranked.c.context_id.asc())
+                .offset((page_number - 1) * limit)
+                .limit(limit)
+                .all()
+            )
+            items = [
+                {
+                    "actor_id": actor_id,
+                    "context_id": row.context_id,
+                    "last_task_at": row.last_task_at,
+                    "task_count": int(row.task_count or 0),
+                    "last_status": row.last_status,
+                }
+                for row in rows
+            ]
+            return {
+                "total": total,
+                "page_number": page_number,
+                "limit": limit,
+                "items": items,
+            }
+        finally:
+            Config.db_session.remove()
+
+    def get_context_actors(self, info: ResolveInfo, context_id: Any) -> list:
+        """Distinct non-null actor_id values of tasks in (partition, context)."""
+        session = Config.db_session
+        partition_key = info.context.get("partition_key") if info else None
+        context_id = str(context_id).strip() if context_id else ""
+        if not partition_key or not str(partition_key).strip() or not context_id:
+            raise ValueError("get_context_actors requires partition_key and context_id")
+
+        restate_tenant(partition_key)
+        try:
+            rows = (
+                session.query(distinct(A2ATaskModel.actor_id))
+                .filter(
+                    A2ATaskModel.partition_key == partition_key,
+                    A2ATaskModel.context_id == context_id,
+                    A2ATaskModel.actor_id.isnot(None),
+                    A2ATaskModel.actor_id != "",
+                )
+                .all()
+            )
+            return [row[0] for row in rows if row[0]]
+        finally:
+            Config.db_session.remove()
 
     def delete(self, info: ResolveInfo, **kwargs: Any) -> bool:
         session = Config.db_session

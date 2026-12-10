@@ -375,6 +375,18 @@ def _context_get_any(
     return default
 
 
+def _request_actor_id(request_context: RequestContext) -> str | None:
+    """Return the trusted gateway actor for request-scoped attribution.
+
+    The actor is captured by the JSON-RPC / SSE entry points into
+    ServerCallContext.state (plan §4). Returns None when absent — the
+    resulting writes stay unattributed (legacy flows).
+    """
+    value = _context_get(request_context, "_gateway_actor_id")
+    normalized = str(value).strip() if value is not None else ""
+    return normalized or None
+
+
 def _context_state_get(request_context: RequestContext, key: str, default: Any = None) -> Any:
     """Read only caller-supplied state captured before SDK id generation."""
     if request_context is None:
@@ -750,6 +762,10 @@ class A2ADaemonExecutor(AgentExecutor):
                         input_data=input_data,
                         context_id=context_id,
                         updated_by="a2a_daemon",
+                        # First creation of this row — attribute it. Later
+                        # writes on the same row omit the actor (repo
+                        # preserves the stored attribution).
+                        actor_id=_request_actor_id(request_context),
                     )
                     # Extract generated task_id from the response
                     if task_result and isinstance(task_result, dict):
@@ -777,6 +793,7 @@ class A2ADaemonExecutor(AgentExecutor):
                         request_context, "show_reasoning", "showReasoning"
                     ),
                     message_id=getattr(getattr(request_context, "message", None), "message_id", None),
+                    actor_id=_request_actor_id(request_context),
                 )
                 # Fix (2026-10-15): the reply's contextId is the conversation
                 # key the bridge used (explicit thread_uuid, else the A2A
@@ -1069,6 +1086,9 @@ class A2ADaemonExecutor(AgentExecutor):
                         input_data=input_data,
                         context_id=context_id,
                         updated_by="a2a_daemon",
+                        # First creation — attribute; completion writes below
+                        # omit the actor (repo preserves stored attribution).
+                        actor_id=_request_actor_id(request_context),
                     )
                     # Extract generated task_id from the response if not provided
                     if not task_id and task_result and isinstance(task_result, dict):
@@ -1102,6 +1122,7 @@ class A2ADaemonExecutor(AgentExecutor):
                         show_reasoning=_context_state_get_any(
                             request_context, "show_reasoning", "showReasoning"
                         ),
+                        actor_id=_request_actor_id(request_context),
                     )
                     # The conversation key the bridge used is the contextId
                     # (same rule as _handle_message_response).
@@ -1177,6 +1198,7 @@ class A2ADaemonExecutor(AgentExecutor):
                         show_reasoning=_context_state_get_any(
                             request_context, "show_reasoning", "showReasoning"
                         ),
+                        actor_id=_request_actor_id(request_context),
                     )
 
                 # The conversation key the bridge used is the contextId

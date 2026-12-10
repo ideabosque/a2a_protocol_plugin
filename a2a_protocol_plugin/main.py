@@ -16,7 +16,10 @@ from silvaengine_daemon.async_utils import run_async as _run_async_impl
 from silvaengine_daemon.partitioning import apply_partition_defaults as _daemon_partition_defaults
 from silvaengine_utility import Graphql, Invoker
 
+from .handlers.a2a_core import _resolve_actor_id
+from .handlers.a2a_jsonrpc_bridge import A2A_PERMISSION_DENIED_ERROR_CODE as _A2A_PERMISSION_DENIED
 from .handlers.config import Config
+
 from .schema import Mutations, Query, type_class
 
 
@@ -119,9 +122,16 @@ class A2ADaemonEngine(Graphql):
 
     def a2a_core_graphql(self, **params: Dict[str, Any]) -> Any:
         apply_partition_defaults(params)
+        # Trusted actor reassertion (plan §2/§4): mutation arguments and any
+        # client metadata cannot set attribution — derive the actor from the
+        # trusted gateway context after all merging, mirroring DEF-BANYAN-001.
+        ctx = params.get("context")
+        if isinstance(ctx, dict):
+            ctx["_gateway_actor_id"] = _resolve_actor_id(ctx)
         partition_key = params.get("partition_key") or params.get("context", {}).get(
             "partition_key"
         )
+
         # DEF-A2A-RLS (2026-11-20): arm and release the session on the thread
         # that actually runs the resolvers (see run_tenant_scoped).
         from .utils.rls import run_tenant_scoped
@@ -222,13 +232,66 @@ class A2ADaemonEngine(Graphql):
             )
 
             trusted_context = params.get("context") or {}
-            trusted_user = trusted_context.get("user") or {}
-            context_state["_gateway_actor_id"] = str(
-                trusted_context.get("user_id") or
-                (trusted_user.get("sub") if isinstance(trusted_user, dict) else "") or ""
-            )
+            # Identity precedence (plan §2): user.user_id -> user.sub ->
+            # top-level user_id -> top-level sub of the trusted gateway
+            # context. Normalized to "" when absent; spoofed request
+            # metadata cannot reach this (it merged above, before the
+            # trusted reassertion).
+            context_state["_gateway_actor_id"] = _resolve_actor_id(trusted_context)
             context = ServerCallContext(state=context_state)
             method = params.get("method", "")
+
+            # Continuation-ownership check (plan §2/§5): a client-supplied
+            # contextId does not prove ownership. message/send and
+            # message/stream must reject another actor's attempt to reuse an
+            # attributed context BEFORE invoking any backend handler or
+            # writing anything. Unattributed contexts (empty actor set) and
+            # requests without an end-user identity stay allowed, so legacy
+            # flows keep working — ownership is never claimed on their behalf.
+            if method in ("message/send", "message/stream", "message/sendStream"):
+                requesting_actor = context_state["_gateway_actor_id"]
+                message_params = (
+                    method_params.get("message")
+                    if isinstance(method_params, dict)
+                    else {}
+                )
+                if not isinstance(message_params, dict):
+                    message_params = {}
+                client_context_id = (
+                    message_params.get("contextId")
+                    or message_params.get("context_id")
+                    or (method_params.get("contextId") if isinstance(method_params, dict) else None)
+                    or (method_params.get("context_id") if isinstance(method_params, dict) else None)
+                    or context_state.get("contextId")
+                    or context_state.get("context_id")
+                )
+                if requesting_actor and client_context_id:
+                    from types import SimpleNamespace as _SimpleNamespace
+                    from silvaengine_daemon.repositories import get_repo
+
+                    # Fail closed: a repo error propagates to the outer
+                    # except and no backend call/write happens.
+                    _ownership_info = _SimpleNamespace(
+                        context={
+                            "partition_key": partition_key,
+                            "logger": self.logger,
+                        }
+                    )
+                    context_actors = get_repo("a2a_task").get_context_actors(
+                        _ownership_info, client_context_id
+                    )
+                    context_actor_set = {
+                        str(a).strip() for a in (context_actors or [])
+                    }
+                    if context_actor_set and requesting_actor not in context_actor_set:
+                        return _dumps(
+                            jsonrpc_error_response(
+                                _A2A_PERMISSION_DENIED,
+                                "The authenticated actor is not permitted to "
+                                "continue this conversation",
+                                params.get("id"),
+                            )
+                        )
 
             if method == "message/send":
                 send_request = build_jsonrpc_sdk_request(SendMessageRequest, params)
