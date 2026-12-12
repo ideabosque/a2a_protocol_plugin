@@ -321,8 +321,12 @@ class A2ADaemonEngine(Graphql):
                     from .handlers.a2a_async_tasks import validate_legacy_task_id
 
                     validate_legacy_task_id(send_request, context)
-                    from .handlers.banyanos_submission import send_once
-                    response = send_once(send_request, context, request_handler, self.logger)
+                    service = getattr(Config.a2a_server, "async_tasks", None)
+                    if service and service.should_auto_wait(send_request, context):
+                        response = _run_async_impl(service.submit_with_auto_wait(send_request, context))
+                    else:
+                        from .handlers.banyanos_submission import send_once
+                        response = send_once(send_request, context, request_handler, self.logger)
                 if response is None:
                     response = _run_async_impl(request_handler.on_message_send(send_request, context))
                 result = jsonrpc_response_from_sdk(response, params.get("id"))
@@ -638,6 +642,12 @@ class A2ADaemonEngine(Graphql):
         except (TypeError, ValueError):
             response = raw
 
+        result = response.get("result") if isinstance(response, dict) else None
+        if isinstance(result, dict) and any(
+            str(result.get(key, "")).startswith("a2a-async-")
+            for key in ("id", "taskId", "task_id")
+        ):
+            return response
         if username:
             try:
                 Invoker.sync_call_async_compatible(

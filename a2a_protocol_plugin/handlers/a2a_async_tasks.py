@@ -1,4 +1,4 @@
-"""Explicit asynchronous execution for persistent A2A daemon processes.
+"""Asynchronous execution for persistent A2A daemon processes.
 
 Work intent and a public task are committed together before acceptance. Running
 backend calls remain process-owned: expired work is failed on observation, never
@@ -64,14 +64,23 @@ def _option(settings: dict, name: str, default: Any) -> Any:
     return settings.get(name, settings.get(name.lower(), os.getenv(name, default)))
 
 
-def _duration(settings: dict, name: str, default: float) -> float:
+def _duration(settings: dict, name: str, default: float, *, allow_zero: bool = False) -> float:
     try:
         value = float(_option(settings, name, default))
     except (ValueError, TypeError) as error:
-        raise ValueError(f"{name} must be a finite positive duration") from error
+        raise ValueError(f"{name} must be a finite duration") from error
+    if allow_zero and value == 0:
+        return value
     if not math.isfinite(value) or value <= 0 or value > 86400:
         raise ValueError(f"{name} must be greater than 0 and at most 86400 seconds")
     return value
+
+
+def _agent_id(state: dict) -> str | None:
+    return (
+        state.get("agent_uuid") or state.get("agentId") or state.get("agent_id")
+        or getattr(Config, "a2a_default_agent_uuid", None)
+    )
 
 
 def _enabled(settings: dict) -> bool:
@@ -91,6 +100,9 @@ class AsyncTaskService:
         self.logger = logger
         self.repository = repository or AsyncTaskRepository()
         self.enabled = _enabled(settings)
+        self.auto_wait_seconds = _duration(
+            settings, "A2A_ASYNC_AUTO_WAIT_SECONDS", 0, allow_zero=True
+        )
         self.execution_timeout = _duration(settings, "A2A_TASK_EXECUTION_TIMEOUT", 600)
         self.cancel_grace = _duration(settings, "A2A_TASK_CANCEL_GRACE", 10)
         self.queue_timeout = _duration(settings, "A2A_TASK_QUEUE_TIMEOUT", 60)
@@ -112,6 +124,36 @@ class AsyncTaskService:
                 raise ValueError("Process async execution is unavailable in AWS Lambda")
             self.runtime = AsyncRuntime(name="a2a-task-worker")
 
+    def should_auto_wait(self, request: Any, context: Any) -> bool:
+        return (
+            self.enabled and self.auto_wait_seconds > 0
+            and not request.message.task_id
+            and not getattr(request.configuration, "return_immediately", False)
+            and context.state.get("operation", "message_response")
+            in ("task_execution", "message_response")
+            and _agent_id(context.state) in self.allowlist
+        )
+
+    async def submit_with_auto_wait(self, request: Any, context: Any) -> Any:
+        deadline = time.monotonic() + self.auto_wait_seconds
+        accepted = await self.submit(request, context)
+        finished = await self.runtime.call(self._wait_for_worker(accepted.id, deadline))
+        task = await self.observe(accepted.id, context)
+        if (
+            finished and task.status.state == _task_state("COMPLETED")
+            and task.status.HasField("message")
+        ):
+            return task.status.message
+        return task
+
+    async def _wait_for_worker(self, task_id: str, deadline: float) -> bool:
+        worker = self._active.get(task_id)
+        if worker is None or worker.done():
+            return True
+        remaining = max(0.0, deadline - time.monotonic())
+        done, _ = await asyncio.wait({worker}, timeout=remaining)
+        return worker in done
+
     async def submit(self, request: Any, context: Any) -> Any:
         if not self.enabled or not self.runtime or self._closed:
             raise UnsupportedOperationError(message="Asynchronous task execution is disabled")
@@ -120,8 +162,7 @@ class AsyncTaskService:
         operation = state.get("operation", "message_response")
         if operation not in ("task_execution", "message_response"):
             raise UnsupportedOperationError(message="This operation does not support async tasks")
-        agent = state.get("agent_uuid") or state.get("agentId") or state.get("agent_id")
-        agent = agent or getattr(Config, "a2a_default_agent_uuid", None)
+        agent = _agent_id(state)
         if not agent or agent not in self.allowlist:
             raise UnsupportedOperationError(message="The agent is not enabled for async tasks")
         partition = str(state.get("partition_key") or "")
@@ -168,7 +209,8 @@ class AsyncTaskService:
         now = time.time()
         intent = {
             **invocation, "task_id": task_id, "agent_id": str(agent),
-            "actor_id": actor, "fingerprint": fingerprint,
+            "actor_id": actor, "message_id": str(message.message_id),
+            "fingerprint": fingerprint,
             "context_id": context_id, "owner": self.owner,
             "accepted_at": now,
             "queue_deadline": now + self.queue_timeout,
@@ -209,15 +251,18 @@ class AsyncTaskService:
                 partition, task, "FAILED", error="worker_shutdown"
             )
             raise UnsupportedOperationError(message="Async task service is stopping")
-        worker = asyncio.create_task(
-            self._work(partition, copy.deepcopy(task), intent, authorization)
-        )
+        worker_task = copy.deepcopy(task)
+        sink = _ProgressSink(self, partition, worker_task, intent)
+        self._progress[task.id] = sink
+        await sink.publish_status("SUBMITTED")
+        worker = asyncio.create_task(self._work(partition, worker_task, intent, authorization))
         self._active[task.id] = worker
         worker.add_done_callback(lambda completed: self._worker_done(task.id, completed))
         return task
 
     def _worker_done(self, task_id: str, worker: asyncio.Task) -> None:
         self._active.pop(task_id, None)
+        self._progress.pop(task_id, None)
         if not worker.cancelled() and worker.exception():
             error = worker.exception()
             self.logger.error(
@@ -316,14 +361,14 @@ class AsyncTaskService:
         monitor = None
         abandoned = threading.Event()
         try:
+            sink = self._progress[task.id]
             if time.time() >= intent["queue_deadline"]:
                 await self._finish(partition, task, "FAILED", error="queue_deadline_exceeded")
                 return
             self._status(task, "WORKING")
             if not await run_blocking(self.repository.save, partition, task):
                 return
-            sink = _ProgressSink(self, partition, task)
-            self._progress[task.id] = sink
+            await sink.publish_status("WORKING")
             work = asyncio.create_task(
                 self._invoke(partition, task, intent, authorization, sink, abandoned)
             )
@@ -376,7 +421,6 @@ class AsyncTaskService:
             await self._stop_backend(task.id)
         finally:
             abandoned.set()
-            self._progress.pop(task.id, None)
             for pending in (work, monitor):
                 if pending and not pending.done():
                     pending.cancel()
@@ -484,7 +528,11 @@ class AsyncTaskService:
         if "pendingApproval" in final.metadata:
             del final.metadata["pendingApproval"]
         final.metadata.update(diagnostics)
-        return await run_blocking(self.repository.save, partition, final)
+        sink = self._progress.get(task.id)
+        saved = await run_blocking(self.repository.save, partition, final)
+        if saved and sink:
+            await sink.publish_status(state)
+        return saved
 
     def close(self) -> None:
         if self._closed:
@@ -495,16 +543,47 @@ class AsyncTaskService:
 
 
 class _ProgressSink:
-    def __init__(self, service: AsyncTaskService, partition: str, task: Any) -> None:
+    def __init__(
+        self, service: AsyncTaskService, partition: str, task: Any, intent: dict,
+    ) -> None:
         self.service = service
         self.partition = partition
         self.task = task
+        self.actor_id = intent["actor_id"]
+        self.agent_id = intent["agent_id"]
+        self.message_id = intent["message_id"]
+        self.terminal = False
         self.last_save = 0.0
         self._lock = asyncio.Lock()
+
+    async def _publish(self, event: dict) -> None:
+        if not self.actor_id or self.terminal:
+            return
+        try:
+            from silvaengine_daemon.sse import sse_manager
+
+            await sse_manager.send_task_event(
+                self.partition, self.actor_id, self.task.id,
+                self.agent_id, self.message_id, event,
+            )
+        except Exception:
+            self.service.logger.debug(
+                "Live task event delivery failed: %s", self.task.id,
+                exc_info=True,
+            )
+
+    async def publish_status(self, state: str) -> None:
+        await self._publish({"type": "task_status", "state": state.lower()})
+        if state not in LIVE_STATUSES:
+            self.terminal = True
 
     async def artifact(self, text: str, metadata: dict | None = None) -> None:
         from .a2a_ai_agent_utility import _is_reasoning_meta
 
+        artifact: dict[str, Any] = {"type": "text", "text": text}
+        if metadata:
+            artifact["metadata"] = metadata
+        await self._publish({"type": "task_artifact", "artifact": artifact})
         if _is_reasoning_meta(metadata):
             return
         async with self._lock:
@@ -525,13 +604,17 @@ class _ProgressSink:
                 if state == "AUTH_REQUIRED" and "pendingApproval" in self.task.metadata:
                     del self.task.metadata["pendingApproval"]
                 self.service._status(self.task, state)
-                await run_blocking(self.service.repository.save, self.partition, self.task)
+                if await run_blocking(self.service.repository.save, self.partition, self.task):
+                    await self.publish_status(state)
 
     async def permission(self, details: Any) -> None:
         async with self._lock:
             self.task.metadata["pendingApproval"] = details
             self.service._status(self.task, "INPUT_REQUIRED")
-            await run_blocking(self.service.repository.save, self.partition, self.task)
+            if not await run_blocking(self.service.repository.save, self.partition, self.task):
+                return
+            await self._publish({"type": "task_permission", "details": details})
+            await self.publish_status("INPUT_REQUIRED")
 
     async def resolve_approval(self, observed: Any, approved: bool, reason: str) -> bool:
         async with self._lock:
@@ -554,6 +637,7 @@ class _ProgressSink:
                 expected_status="INPUT_REQUIRED",
             ):
                 self.task.CopyFrom(resumed)
+                await self.publish_status("WORKING")
             return True
 
 

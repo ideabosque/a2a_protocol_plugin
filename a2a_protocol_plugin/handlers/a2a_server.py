@@ -270,6 +270,8 @@ class ExternalRunRequestHandler(DefaultRequestHandler):
         from .a2a_async_tasks import validate_legacy_task_id
 
         validate_legacy_task_id(params, context)
+        if self.async_tasks and self.async_tasks.should_auto_wait(params, context):
+            return await self.async_tasks.submit_with_auto_wait(params, context)
         return await super().on_message_send(params, context)
 
     async def on_get_task(self, params, context):

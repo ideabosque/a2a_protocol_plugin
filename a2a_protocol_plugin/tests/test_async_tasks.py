@@ -95,6 +95,7 @@ class Harness:
             settings={
                 "A2A_ASYNC_TASKS_ENABLED": True,
                 "A2A_ASYNC_AGENT_ALLOWLIST": ["agent"],
+                "A2A_ASYNC_AUTO_WAIT_SECONDS": 0,
                 "A2A_TASK_EXECUTION_TIMEOUT": 3,
                 "A2A_TASK_CANCEL_GRACE": 0.1,
                 **settings,
@@ -181,6 +182,80 @@ def harness(monkeypatch):
     current = Harness(monkeypatch)
     yield current
     current.close()
+
+
+def test_auto_wait_returns_fast_message_and_replays_without_dispatch(harness):
+    harness.service.auto_wait_seconds = 1
+    harness.release.set()
+    body = harness.body()
+    del body["params"]["configuration"]
+    reply = harness.send(body)["result"]
+    assert reply["parts"][0]["text"] == "finished"
+    assert "status" not in reply
+    assert harness.observe(reply["taskId"])["result"]["status"]["message"] == reply
+    assert harness.send(body)["result"] == reply
+    assert harness.invocations == 1
+
+
+def test_auto_wait_timeout_keeps_single_worker_alive(harness):
+    harness.service.auto_wait_seconds = 0.08
+    body = harness.body()
+    del body["params"]["configuration"]
+    started = time.monotonic()
+    reply = harness.send(body)["result"]
+    assert 0.07 <= time.monotonic() - started < 2
+    assert reply["status"]["state"] == "TASK_STATE_WORKING"
+    assert harness.started.is_set()
+    harness.release.set()
+    assert harness.wait(reply["id"]) == harness.observe(reply["id"])["result"]
+    assert harness.invocations == 1
+
+
+def test_auto_wait_does_not_delay_explicit_immediate(harness):
+    harness.service.auto_wait_seconds = 2
+    started = time.monotonic()
+    reply = harness.send()["result"]
+    assert time.monotonic() - started < 1
+    assert reply["status"]["state"] == "TASK_STATE_SUBMITTED"
+
+
+def test_auto_wait_native_handler_returns_message(harness):
+    harness.service.auto_wait_seconds = 1
+    harness.release.set()
+    body = harness.body()
+    del body["params"]["configuration"]
+    request = build_jsonrpc_sdk_request(SendMessageRequest, body)
+    context = ServerCallContext(state={
+        "partition_key": "ep#tenant-a", "_gateway_actor_id": "user-a",
+        "agent_uuid": "agent", "stream": False,
+    })
+    reply = asyncio.run(harness.handler.on_message_send(request, context))
+    assert reply.parts[0].text == "finished"
+    assert harness.invocations == 1
+
+
+@pytest.mark.parametrize("enabled,agent,operation,seconds", [
+    (False, "agent", "message_response", 1),
+    (True, "other", "message_response", 1),
+    (True, "agent", "approval_response", 1),
+    (True, "agent", "task_execution", 0),
+])
+def test_auto_wait_exclusions(monkeypatch, enabled, agent, operation, seconds):
+    current = Harness(monkeypatch, A2A_ASYNC_TASKS_ENABLED=enabled, A2A_ASYNC_AUTO_WAIT_SECONDS=seconds)
+    try:
+        body = current.body()
+        del body["params"]["configuration"]
+        request = build_jsonrpc_sdk_request(SendMessageRequest, body)
+        context = ServerCallContext(state={"operation": operation, "agent_uuid": agent})
+        assert not current.service.should_auto_wait(request, context)
+    finally:
+        current.close()
+
+
+@pytest.mark.parametrize("seconds", ["nan", "inf", "bad", -1, 86401])
+def test_invalid_auto_wait_rejected(monkeypatch, seconds):
+    with pytest.raises(ValueError, match="A2A_ASYNC_AUTO_WAIT_SECONDS"):
+        Harness(monkeypatch, A2A_ASYNC_AUTO_WAIT_SECONDS=seconds)
 
 
 def test_accepts_persisted_task_before_backend_finishes(harness):
@@ -390,10 +465,16 @@ def test_expired_orphan_is_failed_without_resubmission(harness):
 
 
 def test_stream_mode_retains_progress_without_legacy_partition_broadcast(harness, monkeypatch):
+    from silvaengine_daemon.sse import sse_manager
+
+    send_task_event = AsyncMock(return_value=1)
+    monkeypatch.setattr(sse_manager, "send_task_event", send_task_event)
+
     async def stream_bridge(**arguments):
         assert arguments["stream_timeout"] == harness.service.execution_timeout
         sink = arguments["event_sink"]
         await sink.artifact("partial")
+        await sink.artifact("private rationale", {"data_format": "reasoning"})
         harness.started.set()
         while not harness.release.is_set():
             await asyncio.sleep(0.005)
@@ -407,9 +488,55 @@ def test_stream_mode_retains_progress_without_legacy_partition_broadcast(harness
     assert harness.started.wait(1)
     progress = harness.observe(task_id)["result"]
     assert progress["artifacts"][0]["parts"][0]["text"] == "partial"
+    assert "private rationale" not in json.dumps(progress)
     harness.release.set()
     final = harness.wait(task_id)
     assert final["artifacts"][0]["parts"][0]["text"] == "partial complete"
+    assert harness.service.runtime.submit(
+        harness.service._wait_for_worker(task_id, time.monotonic() + 1)
+    ).result(timeout=2)
+    delivered = [
+        call.args[5] for call in send_task_event.await_args_list
+        if call.args[5].get("type") == "task_artifact"
+    ]
+    assert any(
+        event["artifact"].get("metadata", {}).get("data_format") == "reasoning"
+        and event["artifact"]["text"] == "private rationale"
+        for event in delivered
+    )
+    assert any(
+        call.args[5] == {"type": "task_status", "state": "completed"}
+        for call in send_task_event.await_args_list
+    )
+    assert all(
+        call.args[:5] == (
+            "ep#tenant-a", "user-a", task_id, "agent", "message-1",
+        )
+        for call in send_task_event.await_args_list
+    )
+
+
+def test_task_event_transport_failure_preserves_polling(harness, monkeypatch):
+    from silvaengine_daemon.sse import sse_manager
+
+    delivery = AsyncMock(side_effect=RuntimeError("unavailable"))
+    monkeypatch.setattr(sse_manager, "send_task_event", delivery)
+    harness.release.set()
+    task_id = harness.send()["result"]["id"]
+    assert harness.wait(task_id)["status"]["message"]["parts"][0]["text"] == "finished"
+    assert delivery.await_count >= 2
+
+
+def test_task_events_require_trusted_actor(harness, monkeypatch):
+    from silvaengine_daemon.sse import sse_manager
+
+    delivery = AsyncMock()
+    monkeypatch.setattr(sse_manager, "send_task_event", delivery)
+    harness.release.set()
+    body = harness.body(_gateway_actor_id="forged", user_id="forged")
+    task_id = harness.send(body, actor="")["result"]["id"]
+    harness.wait(task_id)
+    delivery.assert_not_awaited()
 
 
 @pytest.fixture

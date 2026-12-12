@@ -24,13 +24,15 @@ environment variables:
 | --- | --- | --- |
 | `A2A_ASYNC_TASKS_ENABLED` | `false` | Enable process-owned async submissions. |
 | `A2A_ASYNC_AGENT_ALLOWLIST` | empty | Explicit published agent IDs, as a list or comma-separated string. |
+| `A2A_ASYNC_AUTO_WAIT_SECONDS` | `0` | Seconds to wait for an ordinary new `message/send` before returning a Task. Zero disables automatic selection. |
 | `A2A_TASK_EXECUTION_TIMEOUT` | `600` | Total execution budget, including handler setup and persistence. Tokens do not extend it. |
 | `A2A_TASK_QUEUE_TIMEOUT` | `60` | Maximum delay between committing intent and starting execution. |
 | `A2A_TASK_CANCEL_GRACE` | `10` | Maximum wait for backend cancellation and cleanup. |
 | `A2A_ASYNC_MAX_TASKS` | `32` | Maximum active tasks per process; overload is rejected before reservation. |
 
 Server settings take precedence over the environment; lowercase setting names
-are accepted. Durations must be finite, positive, and at most 86,400 seconds.
+are accepted. Durations must be finite, positive, and at most 86,400 seconds,
+except that the automatic wait also accepts zero.
 Clients cannot increase these budgets through request metadata.
 
 Enable only handlers verified for this execution profile. Synchronous and
@@ -69,14 +71,44 @@ new snapshot arrives. Do not append an entire snapshot as another token.
 
 `stream` selects the handler output mode independently of immediate return.
 For non-streaming handlers, the final artifact may be the first output.
-Async progress stays in the owner-authorized task snapshot rather than the
-legacy partition-wide SSE broadcast. New-mode SSE replay, push delivery, and a
-durable event outbox are not implemented by this increment.
+Async progress is available through owner-authorized snapshots and private
+live streams. The legacy partition broadcast never carries these events.
 
-Without `returnImmediately`, or with it explicitly false, the existing blocking
-reply and collected `message/stream` contracts are preserved. Disabled async
-submissions return an SDK-typed error rather than silently blocking. The native
-SDK request handler and gateway dispatch use the same async service.
+With async enabled and `A2A_ASYNC_AUTO_WAIT_SECONDS=15`, an allowlisted
+agent starts one persisted task for each new chat request. If it succeeds
+within 15 seconds the caller receives the final Message. Otherwise the caller
+receives the Task and can poll `tasks/get` or respond to a pending approval.
+The wait expiring does not cancel or restart work. `returnImmediately: true`
+skips the wait. Omitted and false values both use the configured wait.
+The execution, queue and cancellation limits remain independent.
+
+## Live task streaming
+
+For automatic handoff, open the authenticated task SSE stream before submitting
+`message/send`. Use the new message ID and published agent ID.
+
+```text
+GET /{endpoint_id}/a2a_sse?message_id={messageId}&agent_id={agentId}
+GET /{endpoint_id}/a2a_sse?task_id={taskId}
+```
+
+The stream emits task status, answer artifacts, separately tagged reasoning
+artifacts, and approval requests. After submission returns a Task, clients can
+also subscribe with `task_id`. Delivery is scoped to the authenticated actor,
+tenant partition, agent, and message/task identity. A task stream is live-only
+and closes after a terminal status. If the bounded client queue overflows, it
+emits `stream_gap` and closes. Reconnect and recover the authoritative
+snapshot using the owner-authorized `tasks/get`. Use the same `Part-Id` and
+authenticated `user_id` or `sub` on all requests. The gateway, daemon and
+plugin need matching task streaming support in the same process.
+
+Task events do not enter the shared SSE replay history. The existing general
+partition stream remains unchanged. A caller without a trusted gateway user
+ID can still poll tasks, but cannot open a task-scoped stream.
+
+With a zero wait, disabled async, or an agent outside the allowlist, ordinary
+requests retain blocking behavior. `message/stream` stays unchanged. Explicit
+async submissions to a disabled service still return a typed error.
 
 The public ID is scoped by trusted tenant, actor, published agent, and
 `messageId`. Identical retries return the same task without another invocation.
