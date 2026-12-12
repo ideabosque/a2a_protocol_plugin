@@ -780,6 +780,26 @@ async def _persist_user_message(
 # ---------------------------------------------------------------------------
 
 
+async def _bridge_call(function, *args, worker_setup=False, **kwargs):
+    if not worker_setup:
+        result = function(*args, **kwargs)
+        return await result if inspect.isawaitable(result) else result
+    from silvaengine_daemon.async_runtime import run_blocking
+    from silvaengine_daemon.async_utils import run_async
+
+    def invoke():
+        try:
+            if Config.DB_BACKEND == "postgresql" and kwargs.get("partition_key"):
+                Config._set_rls_context(kwargs["partition_key"])
+            result = function(*args, **kwargs)
+            return run_async(result) if inspect.isawaitable(result) else result
+        finally:
+            if Config.DB_BACKEND == "postgresql" and Config.db_session:
+                Config.db_session.remove()
+
+    return await run_blocking(invoke)
+
+
 async def execute_ai_agent_non_streaming(
     partition_key: str,
     agent_uuid: str | None,
@@ -793,6 +813,10 @@ async def execute_ai_agent_non_streaming(
     forwarded_authorization: str | None = None,
     message_id: str | None = None,
     actor_id: str | None = None,
+    on_run_id: Any = None,
+    input_files: list[dict[str, Any]] | None = None,
+    input_data_parts: list[dict[str, Any]] | None = None,
+    worker_setup: bool = False,
 ) -> BridgeResult:
     """
     Full non-streaming lifecycle: resolve agent, load handler, build messages,
@@ -801,15 +825,28 @@ async def execute_ai_agent_non_streaming(
     _logger = logger or (Config.logger if Config.logger else logging.getLogger(__name__))
 
     # 1. Resolve agent
-    agent_config = await resolve_agent(partition_key, agent_uuid, logger=_logger)
+    agent_config = await _bridge_call(
+        resolve_agent, partition_key, agent_uuid, logger=_logger,
+        worker_setup=worker_setup,
+    )
     if not agent_config:
         return BridgeResult(
             error=f"Agent not found: {agent_uuid or _default_agent_uuid()}"
         )
+    if worker_setup and agent_config.get("class_name") in {
+        "BanyanosAgentHandler", "A2AProxyHandler",
+    }:
+        return BridgeResult(
+            error="This backend requires its native task observation adapter",
+            metadata={"async_error_code": "unsupported_async_backend"},
+        )
 
     # 2. Load handler
     try:
-        handler = load_agent_handler(agent_config, logger=_logger)
+        handler = await _bridge_call(
+            load_agent_handler, agent_config, logger=_logger,
+            worker_setup=worker_setup,
+        )
     except Exception as e:
         _logger.error(f"Failed to load handler: {e}", exc_info=True)
         return BridgeResult(error=f"Handler import failed: {e}")
@@ -820,7 +857,8 @@ async def execute_ai_agent_non_streaming(
     conversation_id = thread_uuid or context_id
     num_of_messages = agent_config.get("num_of_messages", 10)
     tool_call_role = agent_config.get("tool_call_role", "tool")
-    messages = await build_input_messages(
+    messages = await _bridge_call(
+        build_input_messages, worker_setup=worker_setup,
         partition_key=partition_key,
         thread_uuid=conversation_id,
         num_of_messages=num_of_messages,
@@ -831,7 +869,8 @@ async def execute_ai_agent_non_streaming(
 
     # 4. Create context
     endpoint_id, part_id = _split_partition_key(partition_key)
-    context = create_core_engine_context(
+    context = await _bridge_call(
+        create_core_engine_context, worker_setup=worker_setup,
         partition_key=partition_key,
         endpoint_id=endpoint_id,
         part_id=part_id,
@@ -846,9 +885,20 @@ async def execute_ai_agent_non_streaming(
     # caller (a proposal, a decision request) must be able to name the task
     # its own output is persisted on.
     context["task_id"] = task_id
+    if input_files:
+        context["input_files"] = input_files
+    if input_data_parts:
+        context["input_data_parts"] = input_data_parts
+    if on_run_id is not None:
+        cancel_event = threading.Event()
+        context["cancel_event"] = cancel_event
+        context["on_run_id"] = lambda run_id: _maybe_call_on_run_id(
+            on_run_id, task_id, run_id, handler, cancel_event
+        )
 
     # 5. Persist the user's message so conversation history includes it
-    await _persist_user_message(
+    await _bridge_call(
+        _persist_user_message, worker_setup=worker_setup,
         partition_key=partition_key,
         thread_uuid=conversation_id,
         user_query=user_query,
@@ -864,10 +914,21 @@ async def execute_ai_agent_non_streaming(
 
     try:
         # Non-streaming call: do not pass stream_queue / stream_event
-        raw_output = ask_model(
-            input_messages=messages,
-            context=context,
-        )
+        if inspect.iscoroutinefunction(ask_model):
+            raw_output = ask_model(input_messages=messages, context=context)
+        else:
+            from silvaengine_daemon.async_runtime import run_blocking
+
+            def invoke_handler():
+                try:
+                    if Config.DB_BACKEND == "postgresql":
+                        Config._set_rls_context(partition_key)
+                    return ask_model(input_messages=messages, context=context)
+                finally:
+                    if Config.DB_BACKEND == "postgresql" and Config.db_session:
+                        Config.db_session.remove()
+
+            raw_output = await run_blocking(invoke_handler)
         if inspect.isawaitable(raw_output):
             raw_output = await raw_output
     except Exception as e:
@@ -884,7 +945,8 @@ async def execute_ai_agent_non_streaming(
         result.message_id = f"msg-{_uuid.uuid4().hex}"
 
     # 8. Persist agent response
-    await _persist_thread_run_message(
+    await _bridge_call(
+        _persist_thread_run_message, worker_setup=worker_setup,
         partition_key=partition_key,
         thread_uuid=conversation_id,
         run_uuid=run_uuid,
@@ -921,6 +983,10 @@ async def execute_ai_agent_streaming(
     show_reasoning: Any = None,
     forwarded_authorization: str | None = None,
     actor_id: str | None = None,
+    event_sink: Any = None,
+    input_files: list[dict[str, Any]] | None = None,
+    input_data_parts: list[dict[str, Any]] | None = None,
+    worker_setup: bool = False,
 ) -> BridgeResult:
     """
     Full streaming lifecycle with dual-path emission.
@@ -937,15 +1003,28 @@ async def execute_ai_agent_streaming(
         stream_timeout = Config.a2a_stream_timeout
 
     # 1. Resolve agent
-    agent_config = await resolve_agent(partition_key, agent_uuid, logger=_logger)
+    agent_config = await _bridge_call(
+        resolve_agent, partition_key, agent_uuid, logger=_logger,
+        worker_setup=worker_setup,
+    )
     if not agent_config:
         return BridgeResult(
             error=f"Agent not found: {agent_uuid or _default_agent_uuid()}"
         )
+    if worker_setup and agent_config.get("class_name") in {
+        "BanyanosAgentHandler", "A2AProxyHandler",
+    }:
+        return BridgeResult(
+            error="This backend requires its native task observation adapter",
+            metadata={"async_error_code": "unsupported_async_backend"},
+        )
 
     # 2. Load handler
     try:
-        handler = load_agent_handler(agent_config, logger=_logger)
+        handler = await _bridge_call(
+            load_agent_handler, agent_config, logger=_logger,
+            worker_setup=worker_setup,
+        )
     except Exception as e:
         _logger.error(f"Failed to load handler: {e}", exc_info=True)
         return BridgeResult(error=f"Handler import failed: {e}")
@@ -956,7 +1035,8 @@ async def execute_ai_agent_streaming(
     conversation_id = thread_uuid or context_id
     num_of_messages = agent_config.get("num_of_messages", 10)
     tool_call_role = agent_config.get("tool_call_role", "tool")
-    messages = await build_input_messages(
+    messages = await _bridge_call(
+        build_input_messages, worker_setup=worker_setup,
         partition_key=partition_key,
         thread_uuid=conversation_id,
         num_of_messages=num_of_messages,
@@ -967,7 +1047,8 @@ async def execute_ai_agent_streaming(
 
     # 4. Create context
     endpoint_id, part_id = _split_partition_key(partition_key)
-    context = create_core_engine_context(
+    context = await _bridge_call(
+        create_core_engine_context, worker_setup=worker_setup,
         partition_key=partition_key,
         endpoint_id=endpoint_id,
         part_id=part_id,
@@ -978,9 +1059,14 @@ async def execute_ai_agent_streaming(
     context["_gateway_authorization"] = forwarded_authorization
     context["_gateway_actor_id"] = actor_id
     context["task_id"] = task_id
+    if input_files:
+        context["input_files"] = input_files
+    if input_data_parts:
+        context["input_data_parts"] = input_data_parts
 
     # 5. Persist the user's message so conversation history includes it
-    await _persist_user_message(
+    await _bridge_call(
+        _persist_user_message, worker_setup=worker_setup,
         partition_key=partition_key,
         thread_uuid=conversation_id,
         user_query=user_query,
@@ -1008,12 +1094,18 @@ async def execute_ai_agent_streaming(
 
     def _run_llm() -> None:
         try:
+            if Config.DB_BACKEND == "postgresql":
+                Config._set_rls_context(partition_key)
             output = ask_model(
                 input_messages=messages,
                 context=context,
                 stream_queue=stream_queue,
                 stream_event=stream_event,
             )
+            if inspect.isawaitable(output):
+                from silvaengine_daemon.async_utils import run_async
+
+                output = run_async(output)
             if isinstance(output, dict):
                 llm_output.update(output)
         except Exception as exc:
@@ -1025,9 +1117,18 @@ async def execute_ai_agent_streaming(
                 pass
         finally:
             stream_event.set()
+            if Config.DB_BACKEND == "postgresql" and Config.db_session:
+                Config.db_session.remove()
 
-    llm_thread = threading.Thread(target=_run_llm, daemon=True)
-    llm_thread.start()
+    managed_call = None
+    llm_thread = None
+    if event_sink is not None:
+        from silvaengine_daemon.async_runtime import run_blocking
+
+        managed_call = asyncio.create_task(run_blocking(_run_llm))
+    else:
+        llm_thread = threading.Thread(target=_run_llm, daemon=True)
+        llm_thread.start()
 
     # 7. Drain loop with dual-path emission
     state = StreamingState()
@@ -1042,6 +1143,8 @@ async def execute_ai_agent_streaming(
     try:
         start_time = time.monotonic()
         while not stream_event.is_set() or not stream_queue.empty():
+            if managed_call is not None and managed_call.done():
+                managed_call.result()
             # Timeout guard
             if (time.monotonic() - start_time) > stream_timeout:
                 _logger.warning("Streaming timeout reached")
@@ -1089,27 +1192,33 @@ async def execute_ai_agent_streaming(
                     tool_call = permission.get("tool_call", {}) if isinstance(permission, dict) else {}
                 except (TypeError, ValueError):
                     tool_call = {}
-                await _broadcast_to_gateway_sse(
-                    partition_key,
-                    {"type": "task_permission", "task_id": sse_task_id,
-                     "details": json.dumps(tool_call, default=str)},
-                    _logger,
-                )
-                await _emit_status_to_sse(
-                    streaming_manager, sse_task_id, "INPUT_REQUIRED", _logger,
-                    partition_key=partition_key,
-                )
+                if event_sink is not None:
+                    await event_sink.permission(tool_call)
+                else:
+                    await _broadcast_to_gateway_sse(
+                        partition_key,
+                        {"type": "task_permission", "task_id": sse_task_id,
+                         "details": json.dumps(tool_call, default=str)},
+                        _logger,
+                    )
+                    await _emit_status_to_sse(
+                        streaming_manager, sse_task_id, "INPUT_REQUIRED", _logger,
+                        partition_key=partition_key,
+                    )
                 state.metadata["pending_approval"] = parsed.value
                 state.metadata["run_id"] = state.run_id
                 continue
             if parsed.name == "auth_required":
                 # Backend signalled an authentication challenge — map to the
                 # A2A AUTH_REQUIRED interrupt state (Phase 13, C7).
-                await _emit_status_to_sdk(event_queue, "AUTH_REQUIRED", _logger)
-                await _emit_status_to_sse(
-                    streaming_manager, sse_task_id, "AUTH_REQUIRED", _logger,
-                    partition_key=partition_key,
-                )
+                if event_sink is not None:
+                    await event_sink.status("AUTH_REQUIRED")
+                else:
+                    await _emit_status_to_sdk(event_queue, "AUTH_REQUIRED", _logger)
+                    await _emit_status_to_sse(
+                        streaming_manager, sse_task_id, "AUTH_REQUIRED", _logger,
+                        partition_key=partition_key,
+                    )
                 state.metadata["auth_required"] = parsed.value
                 state.metadata["run_id"] = state.run_id
                 continue
@@ -1136,16 +1245,22 @@ async def execute_ai_agent_streaming(
                 # single accumulated Message after the stream completes,
                 # not one Message per token (A2A SDK v2 rejects multiple
                 # Message objects from on_message_send_stream).
-                await _emit_to_sse(
-                    streaming_manager, sse_task_id, parsed.value, _logger,
-                    partition_key=partition_key,
-                    metadata=parsed.meta,
-                )
+                if event_sink is not None:
+                    await event_sink.artifact(parsed.value, parsed.meta)
+                else:
+                    await _emit_to_sse(
+                        streaming_manager, sse_task_id, parsed.value, _logger,
+                        partition_key=partition_key,
+                        metadata=parsed.meta,
+                    )
 
         # The handler sets stream_event inside its own `finally`, which runs
         # before _run_llm records the return value — so the drain loop can exit
         # first. Join briefly so llm_output is populated before we read it.
-        llm_thread.join(timeout=5)
+        if managed_call is not None:
+            await asyncio.wait_for(asyncio.shield(managed_call), timeout=5)
+        elif llm_thread is not None:
+            await asyncio.to_thread(llm_thread.join, 5)
         final_output = normalize_final_output(llm_output)
         handler_metadata = llm_output.get("metadata")
         if not isinstance(handler_metadata, dict):
@@ -1153,7 +1268,9 @@ async def execute_ai_agent_streaming(
 
         # Final state
         canceled = bool(getattr(stream_event, "cancelled", False))
-        final_content = "Request canceled." if canceled else "".join(state.chunks)
+        final_content = "Request canceled." if canceled else (
+            "".join(state.chunks) or final_output.content
+        )
         if canceled:
             state.error = None
             result = BridgeResult(content=final_content, role="agent", metadata={"canceled": True})
@@ -1167,6 +1284,7 @@ async def execute_ai_agent_streaming(
                 role="agent",
                 metadata={**handler_metadata, **state.metadata},
                 output_data=final_output.output_data,
+                output_files=final_output.output_files,
             )
             # Return the model's reasoning alongside (never inside) the answer.
             reasoning = "".join(state.reasoning_chunks)
@@ -1194,7 +1312,7 @@ async def execute_ai_agent_streaming(
         # EventQueue because on_message_send rejects TaskStatusUpdateEvent.
         # Stamp the reply with the conversation key so the client learns the
         # contextId to echo back on the next turn.
-        if (final_content or result.output_data) and not state.error:
+        if event_sink is None and (final_content or result.output_data) and not state.error:
             await _emit_to_sdk(
                 event_queue,
                 final_content,
@@ -1204,14 +1322,16 @@ async def execute_ai_agent_streaming(
             )
 
         # Emit final status to SSE only (not SDK EventQueue)
-        await _emit_status_to_sse(
-            streaming_manager, sse_task_id, "CANCELED" if canceled else "COMPLETED" if not state.error else "FAILED", _logger,
-            partition_key=partition_key,
-        )
+        if event_sink is None:
+            await _emit_status_to_sse(
+                streaming_manager, sse_task_id, "CANCELED" if canceled else "COMPLETED" if not state.error else "FAILED", _logger,
+                partition_key=partition_key,
+            )
 
         # Persist under the conversation key so the next turn's history lookup
         # (keyed the same way) finds this reply.
-        await _persist_thread_run_message(
+        await _bridge_call(
+            _persist_thread_run_message, worker_setup=worker_setup,
             partition_key=partition_key,
             thread_uuid=effective_thread_uuid,
             run_uuid=run_uuid,
@@ -1225,6 +1345,11 @@ async def execute_ai_agent_streaming(
         )
 
         return result
+    except asyncio.CancelledError:
+        stream_event.set()
+        if managed_call is not None:
+            managed_call.cancel()
+        raise
     except Exception as e:
         _logger.error(f"Streaming drain loop error: {e}", exc_info=True)
         # Ensure the event is set so the thread can exit

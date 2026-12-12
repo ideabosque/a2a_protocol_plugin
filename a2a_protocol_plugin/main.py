@@ -143,6 +143,13 @@ class A2ADaemonEngine(Graphql):
 
     def a2a(self, **params: Dict[str, Any]) -> Any:
         """Serverless A2A JSON-RPC protocol handler."""
+        try:
+            return self._a2a(**params)
+        finally:
+            if Config.DB_BACKEND == "postgresql" and Config.db_session:
+                Config.db_session.remove()
+
+    def _a2a(self, **params: Dict[str, Any]) -> Any:
         apply_partition_defaults(params)
 
         # In PostgreSQL mode, set the RLS tenant context for this A2A call so
@@ -297,8 +304,25 @@ class A2ADaemonEngine(Graphql):
                 send_request = build_jsonrpc_sdk_request(SendMessageRequest, params)
                 if not any(getattr(part, "text", "").strip() for part in send_request.message.parts):
                     return _dumps(jsonrpc_error_response(-32602, "A non-empty text message is required", params.get("id")))
-                from .handlers.banyanos_submission import send_once
-                response = send_once(send_request, context, request_handler, self.logger)
+                immediate = bool(
+                    getattr(
+                        getattr(send_request, "configuration", None),
+                        "return_immediately",
+                        False,
+                    )
+                )
+                if immediate:
+                    from .handlers.a2a_async_tasks import async_service
+
+                    response = _run_async_impl(
+                        async_service(Config.a2a_server).submit(send_request, context)
+                    )
+                else:
+                    from .handlers.a2a_async_tasks import validate_legacy_task_id
+
+                    validate_legacy_task_id(send_request, context)
+                    from .handlers.banyanos_submission import send_once
+                    response = send_once(send_request, context, request_handler, self.logger)
                 if response is None:
                     response = _run_async_impl(request_handler.on_message_send(send_request, context))
                 result = jsonrpc_response_from_sdk(response, params.get("id"))
@@ -325,14 +349,28 @@ class A2ADaemonEngine(Graphql):
             elif method == "tasks/get":
                 get_request = build_jsonrpc_sdk_request(GetTaskRequest, params)
                 from .handlers.banyanos_submission import observe
-                response = observe(get_request.id, context, self.logger)
+                if get_request.id.startswith("a2a-async-"):
+                    from .handlers.a2a_async_tasks import async_service
+
+                    response = _run_async_impl(
+                        async_service(Config.a2a_server).observe(get_request.id, context)
+                    )
+                else:
+                    response = observe(get_request.id, context, self.logger)
                 if response is None:
                     response = _run_async_impl(request_handler.on_get_task(get_request, context))
                 result = jsonrpc_response_from_sdk(response, params.get("id"))
             elif method == "tasks/cancel":
                 cancel_request = build_jsonrpc_sdk_request(CancelTaskRequest, params)
                 from .handlers.banyanos_submission import observe
-                response = observe(cancel_request.id, context, self.logger, cancel=True)
+                if cancel_request.id.startswith("a2a-async-"):
+                    from .handlers.a2a_async_tasks import async_service
+
+                    response = _run_async_impl(
+                        async_service(Config.a2a_server).cancel(cancel_request.id, context)
+                    )
+                else:
+                    response = observe(cancel_request.id, context, self.logger, cancel=True)
                 if response is None:
                     response = _run_async_impl(request_handler.on_cancel_task(cancel_request, context))
                 result = jsonrpc_response_from_sdk(response, params.get("id"))

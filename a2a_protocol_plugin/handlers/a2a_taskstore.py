@@ -34,6 +34,8 @@ from a2a.server.tasks import TaskStore
 # Import Task type and related types from A2A SDK
 from a2a.types import Message, Part, Role, Task, TaskState, TaskStatus
 
+from .config import Config
+
 __author__ = "SilvaEngine Team"
 
 # Bound the in-memory event cache so long-running processes don't grow unbounded.
@@ -173,6 +175,11 @@ class DynamoDBA2ATaskStore(TaskStore):
 
         partition_key = self._partition_key(context)
         try:
+            if str(task_id).startswith("a2a-async-"):
+                from .a2a_async_tasks import async_service
+
+                return await async_service(Config.a2a_server).observe(task_id, context)
+
             # Get task data from DynamoDB via GraphQL wrapper
             task_dict = await get_a2a_task(
                 partition_key=partition_key, task_id=task_id
@@ -238,6 +245,16 @@ class DynamoDBA2ATaskStore(TaskStore):
         self.logger.info(f"Saving task {task_id} to DynamoDB")
 
         try:
+            task_metadata = dict(getattr(task, "metadata", None) or {})
+            if task_metadata.get("executionMode") == "async":
+                from .async_task_repository import AsyncTaskRepository
+                from a2a.utils.errors import TaskNotFoundError
+
+                if await self.get(task_id, context) is None:
+                    raise TaskNotFoundError(message="Task not found")
+                AsyncTaskRepository().save(partition_key, task)
+                return
+
             # Convert Task object to dict for DynamoDB
             task_dict = self._task_to_dict(task)
 
@@ -353,6 +370,14 @@ class DynamoDBA2ATaskStore(TaskStore):
         Returns:
             Task object
         """
+        from .async_task_repository import SNAPSHOT_KEY
+
+        snapshot = (task_dict.get("output_data") or {}).get(SNAPSHOT_KEY)
+        if isinstance(snapshot, dict):
+            from .async_task_repository import task_from_snapshot
+
+            return task_from_snapshot(snapshot)
+
         # If Task is actually a Dict (fallback), just return the dict
         if Task == dict[str, Any]:
             return task_dict
@@ -536,6 +561,15 @@ class DynamoDBA2ATaskStore(TaskStore):
 
             tasks = []
             for task_dict in task_dicts:
+                from .async_task_repository import INTENT_KEY
+
+                intent = (task_dict.get("input_data") or {}).get(INTENT_KEY)
+                if isinstance(intent, dict):
+                    actor = str((getattr(context, "state", {}) or {}).get(
+                        "_gateway_actor_id"
+                    ) or "")
+                    if intent.get("actor_id", "") != actor:
+                        continue
                 task = self._dict_to_task(task_dict)
                 # _dict_to_task falls back to the raw dict when Task
                 # construction fails; only real Tasks belong in the response.

@@ -100,6 +100,66 @@ def _paginate_params(page_number: Any, limit: Any, default_limit: int):
 class A2ATaskRepository(EntityRepository):
     """DynamoDB repository for A2ATask entity."""
 
+    def get_async(self, *, partition_key, task_id):
+        try:
+            return _normalize(_fn_mod.A2ATaskModel.get(
+                partition_key, task_id, consistent_read=True
+            ))
+        except _fn_mod.A2ATaskModel.DoesNotExist:
+            return None
+
+    def reserve_async(self, info, **kwargs):
+        import pendulum
+        from pynamodb.exceptions import PutError
+
+        model = _fn_mod.A2ATaskModel
+        now = pendulum.now("UTC")
+        actor = info.context.get("_gateway_actor_id") or None
+        row = model(
+            **kwargs, actor_id=actor, created_at=now, updated_at=now,
+            created_at_sdk=now, last_modified=now,
+        )
+        try:
+            row.save(condition=model.partition_key.does_not_exist())
+            _fn_mod.purge_cache()(lambda current_info, **keys: None)(
+                info, task_id=kwargs["task_id"]
+            )
+            return _normalize(row), True
+        except PutError as error:
+            if error.cause_response_code != "ConditionalCheckFailedException":
+                raise
+            return self.get_async(
+                partition_key=kwargs["partition_key"], task_id=kwargs["task_id"]
+            ), False
+
+    def save_async(self, info, *, task_id, status, output_data):
+        import pendulum
+        from pynamodb.exceptions import UpdateError
+        from ....handlers.async_task_repository import LIVE_STATUSES, TERMINAL_STATUSES
+
+        model = _fn_mod.A2ATaskModel
+        row = model(info.context["partition_key"], task_id)
+        now = pendulum.now("UTC")
+        actions = [
+            model.status.set(status), model.output_data.set(output_data),
+            model.updated_at.set(now), model.last_modified.set(now),
+        ]
+        if status in TERMINAL_STATUSES:
+            actions.append(model.completed_at.set(now))
+        try:
+            row.update(
+                actions=actions,
+                condition=(model.status.is_in(*LIVE_STATUSES))
+                & (model.task_type == "async_task"),
+            )
+            _fn_mod.purge_cache()(lambda current_info, **keys: None)(
+                info, task_id=task_id
+            )
+            return True
+        except UpdateError as error:
+            if error.cause_response_code == "ConditionalCheckFailedException":
+                return False
+            raise
     @property
     def entity_type(self) -> str:
         return "a2a_task"
@@ -125,6 +185,8 @@ class A2ATaskRepository(EntityRepository):
         return _fn_mod.resolve_a2a_task_list(info, **filters)
 
     def insert_update(self, info: Any, **kwargs: Any) -> Optional[Dict[str, Any]]:
+        if str(kwargs.get("task_id") or "").startswith("a2a-async-"):
+            raise ValueError("Async tasks must be updated through their lifecycle")
         return _fn_mod.insert_update_a2a_task(info, **kwargs)
 
     def delete(self, info: Any, **kwargs: Any) -> bool:

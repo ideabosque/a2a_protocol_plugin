@@ -1411,6 +1411,11 @@ class A2ADaemonExecutor(AgentExecutor):
             )
             return
 
+        if str(task_id).startswith("a2a-async-") and getattr(self, "async_tasks", None):
+            await self.async_tasks.observe(
+                task_id, request_context.call_context
+            )
+
         resolved = await self._resolve_external_approval(
             task_id, approved, reason or ""
         )
@@ -1519,15 +1524,13 @@ class A2ADaemonExecutor(AgentExecutor):
         if run.stream_event:
             run.stream_event.cancelled = True
 
-        import asyncio
+        from silvaengine_daemon.async_runtime import run_blocking
 
-        await asyncio.get_running_loop().run_in_executor(
-            None, run.handler.cancel_run, run.run_id
-        )
+        stopped = await run_blocking(run.handler.cancel_run, run.run_id)
         if run.stream_event:
             run.stream_event.set()
         self._unregister_external_run(task_id)
-        return True
+        return bool(stopped)
 
     async def _resolve_external_approval(
         self,

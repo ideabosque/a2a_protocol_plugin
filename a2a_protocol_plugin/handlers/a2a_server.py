@@ -15,6 +15,7 @@ This implementation provides:
 """
 
 import logging
+from contextlib import asynccontextmanager
 from typing import Any
 
 # A2A SDK v1 is required with http-server extras.
@@ -184,7 +185,10 @@ class A2AServerCallContextBuilder(DefaultServerCallContextBuilder):
             # ``partition_key``, ``headers``). Banyanos identity (BanyanosAgent
             # handler) and every other backend trust these keys. Drop any
             # metadata key that would clobber a reserved key.
-            _RESERVED_STATE_KEYS = ("partition_key", "headers", "endpoint_id", "part_id")
+            _RESERVED_STATE_KEYS = (
+                "partition_key", "headers", "endpoint_id", "part_id",
+                "_gateway_actor_id", "_gateway_authorization",
+            )
             for reserved in _RESERVED_STATE_KEYS:
                 metadata.pop(reserved, None)
             state.update(metadata)
@@ -237,8 +241,13 @@ class A2AJsonRpcCompatibilityEndpoint:
 
             return JSONResponse(jsonrpc_response_from_sdk(response, request_id))
         except Exception as e:
+            from a2a.utils.errors import A2AError, JSON_RPC_ERROR_CODE_MAP
+
+            code = JSON_RPC_ERROR_CODE_MAP.get(type(e), -32603) if isinstance(
+                e, A2AError
+            ) else -32603
             return JSONResponse(
-                jsonrpc_error_response(-32603, str(e), body.get("id")),
+                jsonrpc_error_response(code, str(e), body.get("id")),
                 status_code=200,
             )
 
@@ -246,11 +255,31 @@ class A2AJsonRpcCompatibilityEndpoint:
 class ExternalRunRequestHandler(DefaultRequestHandler):
     """Stop the external runtime after the SDK's owner-scoped cancel succeeds."""
 
-    def __init__(self, *, cancel_external_run, **kwargs):
+    def __init__(self, *, cancel_external_run, async_tasks=None, **kwargs):
         self.cancel_external_run = cancel_external_run
+        self.async_tasks = async_tasks
         super().__init__(**kwargs)
 
+    async def on_message_send(self, params, context):
+        if getattr(params.configuration, "return_immediately", False):
+            if self.async_tasks is None:
+                from a2a.utils.errors import UnsupportedOperationError
+
+                raise UnsupportedOperationError(message="Async task service is unavailable")
+            return await self.async_tasks.submit(params, context)
+        from .a2a_async_tasks import validate_legacy_task_id
+
+        validate_legacy_task_id(params, context)
+        return await super().on_message_send(params, context)
+
+    async def on_get_task(self, params, context):
+        if str(params.id).startswith("a2a-async-") and self.async_tasks is not None:
+            return await self.async_tasks.observe(params.id, context)
+        return await super().on_get_task(params, context)
+
     async def on_cancel_task(self, params, context):
+        if str(params.id).startswith("a2a-async-") and self.async_tasks is not None:
+            return await self.async_tasks.cancel(params.id, context)
         # Fix (2026-10-16): SDK remote cancellation changes stored state but
         # cannot interrupt a separately managed Goose/Hermes process.
         task = await super().on_cancel_task(params, context)
@@ -297,6 +326,7 @@ class A2AProtocolServer:
         self.request_handler = None
         self.task_store = None
         self.agent_executor = None
+        self.async_tasks = None
         self.initialization_error = None
 
         try:
@@ -305,7 +335,24 @@ class A2AProtocolServer:
         except Exception as e:
             self.initialization_error = str(e)
             self.logger.error(f"A2A Server initialization failed: {e}", exc_info=True)
+            self.close()
             self.app = None
+
+    def close(self) -> None:
+        if self.async_tasks:
+            self.async_tasks.close()
+
+    @asynccontextmanager
+    async def _lifespan(self, app):
+        try:
+            yield
+        finally:
+            from silvaengine_daemon.async_runtime import run_blocking
+
+            await run_blocking(self.close)
+            client = getattr(self, "_push_httpx_client", None)
+            if client is not None:
+                await client.aclose()
 
     def _initialize_a2a_server(self) -> None:
         """
@@ -397,6 +444,11 @@ class A2AProtocolServer:
             task_store=self.task_store,
             streaming_manager=self.streaming_manager,
         )
+        from .a2a_async_tasks import AsyncTaskService
+
+        self.async_tasks = AsyncTaskService(
+            executor=self.agent_executor, settings=self.settings, logger=self.logger
+        )
 
         webhook_allowlist = self._setting_list(
             "A2A_PUSH_WEBHOOK_ALLOWLIST", "a2a_push_webhook_allowlist"
@@ -432,6 +484,7 @@ class A2AProtocolServer:
         # Create request handler - routes A2A RPC calls to executor.
         self.request_handler = ExternalRunRequestHandler(
             cancel_external_run=self.agent_executor._cancel_external_run,
+            async_tasks=self.async_tasks,
             agent_executor=self.agent_executor,
             task_store=self.task_store,
             agent_card=self.agent_card,
@@ -460,7 +513,8 @@ class A2AProtocolServer:
                     context_builder=A2AServerCallContextBuilder(),
                     enable_v0_3_compat=True,
                 ),
-            ]
+            ],
+            lifespan=self._lifespan,
         )
 
         # Phase 7: Register SSE streaming endpoints

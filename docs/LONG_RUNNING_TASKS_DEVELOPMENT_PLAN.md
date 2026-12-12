@@ -1,9 +1,18 @@
 # Long-Running Tasks and SSE Delivery Development Plan
 
-Updated: 2026-11-10. Status: **Phase 1 partially implemented** on branch
+Updated: 2026-12-11. Status: **Phase 1 and process execution increment implemented**.
+Branch `feature/async-support` adds explicit immediate return, atomic task/work
+intent reservation on both repositories, a shared daemon-owned runtime,
+snapshot progress/final output, bounded execution/cancellation, and terminal
+state fencing. See [ASYNC_TASKS.md](ASYNC_TASKS.md) for the implemented contract.
+This is a persistent-process profile: full Phase 2 durable dispatch/leases,
+restart reconciliation, and Phases 4–5 remain open. The original certification
+below describes the earlier increment, not live certification of this branch.
+
+Earlier status: **Phase 1 partially implemented** on branch
 `feature/long-running-tasks` (SDK cancellation contract, the bounded/offline
 test guards, the captured response contract, and the gateway's SSE cursor).
-Phases 2–5 are NOT implemented. The measured state, the live findings and
+The measured state, the live findings and
 the scenario-by-scenario coverage are recorded in
 `docker-a2a-gateway/docs/LONG_RUNNING_TASKS_CERTIFICATION.md` — an
 unimplemented requirement or a collection stall is never recorded as a pass.

@@ -28,10 +28,10 @@ packages = [{include = "a2a_protocol_plugin"}]
 python = "^3.10"
 
 # Core dependency: shared daemon plumbing
-silvaengine-daemon = ">=0.0.1"
+silvaengine-daemon = ">=0.0.2"
 
 # A2A SDK (Starlette transitive via http-server extra for SDK protocol server)
-a2a-sdk = {extras = ["http-server"], version = ">=1.0.0"}
+a2a-sdk = {extras = ["http-server"], version = ">=1.0.0,<2.0.0"}
 
 # Authentication (JWT verification — gateway handles token issuance)
 python-jose = {extras = ["cryptography"], version = "^3.3.0"}
@@ -85,3 +85,4 @@ pytest = "^7.4.0"
 pytest-asyncio = "^0.21.0"
 pytest-cov = "^4.1.0"
 ruff = "^0.0.292"
+moto = {version = ">=5,<6", extras = ["dynamodb"]}

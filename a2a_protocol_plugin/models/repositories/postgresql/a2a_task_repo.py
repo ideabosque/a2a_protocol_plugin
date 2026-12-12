@@ -54,6 +54,68 @@ def _truncated(value: Any, max_length: int = 255) -> Optional[str]:
 class A2ATaskPGRepository(EntityRepository):
     """PostgreSQL repository for A2ATask entity."""
 
+    def get_async(self, *, partition_key, task_id):
+        try:
+            return self.get(partition_key=partition_key, task_id=task_id)
+        finally:
+            Config.db_session.remove()
+
+    def reserve_async(self, info, **kwargs):
+        from sqlalchemy.dialects.postgresql import insert
+
+        partition_key = kwargs["partition_key"]
+        session = Config.db_session
+        now = pendulum.now("UTC")
+        try:
+            restate_tenant(partition_key)
+            statement = insert(A2ATaskModel).values(
+                **kwargs, actor_id=_normalized_actor_id(info),
+                created_at=now, updated_at=now,
+                created_at_sdk=now, last_modified=now,
+            ).on_conflict_do_nothing(
+                index_elements=["partition_key", "task_id"]
+            ).returning(A2ATaskModel.task_id)
+            created = session.execute(statement).scalar_one_or_none() is not None
+            session.commit()
+            restate_tenant(partition_key)
+            row = self.get(partition_key=partition_key, task_id=kwargs["task_id"])
+            self._purge_cache(info, partition_key, kwargs["task_id"])
+            return row, created
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            Config.db_session.remove()
+
+    def save_async(self, info, *, task_id, status, output_data):
+        from ....handlers.async_task_repository import LIVE_STATUSES
+
+        partition_key = info.context["partition_key"]
+        session = Config.db_session
+        now = pendulum.now("UTC")
+        values = {
+            "status": status, "output_data": output_data,
+            "updated_at": now, "last_modified": now,
+        }
+        if status in _TERMINAL_STATUSES:
+            values["completed_at"] = now
+        try:
+            restate_tenant(partition_key)
+            changed = session.query(A2ATaskModel).filter(
+                A2ATaskModel.partition_key == partition_key,
+                A2ATaskModel.task_id == task_id,
+                A2ATaskModel.task_type == "async_task",
+                A2ATaskModel.status.in_(LIVE_STATUSES),
+            ).update(values, synchronize_session=False)
+            session.commit()
+            self._purge_cache(info, partition_key, task_id)
+            return bool(changed)
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            Config.db_session.remove()
+
     @property
     def entity_type(self) -> str:
         return "a2a_task"
@@ -139,6 +201,9 @@ class A2ATaskPGRepository(EntityRepository):
             "partition_key"
         )
         task_id = kwargs.get("task_id")
+
+        if str(task_id or "").startswith("a2a-async-"):
+            raise ValueError("Async tasks must be updated through their lifecycle")
 
         if not task_id:
             task_id = str(uuid.uuid4())

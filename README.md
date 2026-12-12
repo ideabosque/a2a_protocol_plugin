@@ -38,3 +38,9 @@ See [development guidance](AGENTS.md), the [development plan](docs/DEVELOPMENT_P
 the [long-running tasks and SSE delivery plan](docs/LONG_RUNNING_TASKS_DEVELOPMENT_PLAN.md),
 and the [pi integration plan](docs/PI_INTEGRATION_PLAN.md),
 the [omp integration plan](docs/OMP_INTEGRATION_PLAN.md).
+
+Explicit asynchronous submissions and process-owned long-running execution are
+available behind `A2A_ASYNC_TASKS_ENABLED` and an agent allowlist. See
+[asynchronous task configuration and guarantees](docs/ASYNC_TASKS.md) for
+submission examples, snapshot polling, cancellation, deadlines, and the
+process-restart limitations.
