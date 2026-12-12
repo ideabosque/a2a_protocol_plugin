@@ -65,10 +65,12 @@ class MemoryRepository:
             }
             return copy.deepcopy(self.rows[key]), True
 
-    def save(self, partition, task):
+    def save(self, partition, task, *, expected_status=None):
         with self.lock:
             row = self.rows[(partition, task.id)]
             if row["status"] not in LIVE_STATUSES:
+                return False
+            if expected_status is not None and row["status"] != expected_status:
                 return False
             payload = sdk_response_to_dict(task)
             row["status"] = payload["status"]["state"].removeprefix("TASK_STATE_")
@@ -408,6 +410,105 @@ def test_stream_mode_retains_progress_without_legacy_partition_broadcast(harness
     harness.release.set()
     final = harness.wait(task_id)
     assert final["artifacts"][0]["parts"][0]["text"] == "partial complete"
+
+
+@pytest.fixture
+def pending_approval(harness, monkeypatch):
+    async def stream_bridge(**arguments):
+        await arguments["event_sink"].permission({"toolCallId": "first"})
+        return await harness.bridge(**arguments)
+
+    monkeypatch.setattr(
+        "a2a_protocol_plugin.handlers.a2a_ai_agent_utility.execute_ai_agent_streaming",
+        stream_bridge,
+    )
+    harness.executor._resolve_external_approval = AsyncMock(return_value=True)
+    task_id = harness.send(harness.body(stream=True))["result"]["id"]
+    assert harness.started.wait(1)
+    assert harness.wait(task_id, "INPUT_REQUIRED")["metadata"]["pendingApproval"] == {
+        "toolCallId": "first"
+    }
+    return task_id
+
+
+def approval_response(harness, task_id, approved=True):
+    body = harness.body(
+        message_id="answer", operation="approval_response",
+        approval_task_id=task_id, approved=approved,
+    )
+    del body["params"]["configuration"]
+    return harness.send(body)
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_approval_resumes_worker_and_snapshot(harness, pending_approval, approved):
+    task_id = pending_approval
+    reply = approval_response(harness, task_id, approved)
+    assert "result" in reply, reply
+    harness.executor._resolve_external_approval.assert_awaited_once_with(task_id, approved, "")
+    current = harness.observe(task_id)["result"]
+    assert current["status"]["state"] == "TASK_STATE_WORKING"
+    assert "pendingApproval" not in current["metadata"]
+    sink = harness.bridge_arguments[0]["event_sink"]
+    harness.service.runtime.submit(sink.artifact("resumed")).result(timeout=1)
+    progress = harness.observe(task_id)["result"]
+    assert progress["artifacts"][0]["parts"][0]["text"] == "resumed"
+    assert progress["status"]["state"] == "TASK_STATE_WORKING"
+    assert "pendingApproval" not in progress["metadata"]
+    approval_response(harness, task_id, approved)
+    assert harness.executor._resolve_external_approval.await_count == 1
+    harness.release.set()
+    assert "pendingApproval" not in harness.wait(task_id)["metadata"]
+
+
+def test_unauthorized_and_unresolved_approval_keep_pending_request(harness, pending_approval):
+    task_id = pending_approval
+    context = ServerCallContext(state={
+        "partition_key": "ep#tenant-a", "_gateway_actor_id": "other",
+    })
+    with pytest.raises(TaskNotFoundError):
+        asyncio.run(harness.service.resolve_approval(task_id, context, True, ""))
+    harness.executor._resolve_external_approval.assert_not_awaited()
+    harness.executor._resolve_external_approval.return_value = False
+    approval_response(harness, task_id)
+    harness.executor._resolve_external_approval.assert_awaited_once()
+    current = harness.observe(task_id)["result"]
+    assert current["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    assert current["metadata"]["pendingApproval"]["toolCallId"] == "first"
+
+
+def test_approval_cannot_clear_newer_permission(harness, pending_approval):
+    task_id = pending_approval
+    context = ServerCallContext(state={
+        "partition_key": "ep#tenant-a", "_gateway_actor_id": "user-a",
+    })
+    stale = asyncio.run(harness.service.observe(task_id, context))
+    sink = harness.bridge_arguments[0]["event_sink"]
+    harness.service.runtime.submit(sink.permission({"toolCallId": "second"})).result(timeout=1)
+    assert not harness.service.runtime.submit(
+        sink.resolve_approval(stale, True, "")
+    ).result(timeout=1)
+    harness.executor._resolve_external_approval.assert_not_awaited()
+    current = harness.observe(task_id)["result"]
+    assert current["metadata"]["pendingApproval"]["toolCallId"] == "second"
+
+
+def test_cancel_during_approval_wins(harness, pending_approval):
+    task_id = pending_approval
+    context = ServerCallContext(state={
+        "partition_key": "ep#tenant-a", "_gateway_actor_id": "user-a",
+    })
+
+    async def cancel_before_reply(*args):
+        await harness.service.cancel(task_id, context)
+        return True
+
+    harness.executor._resolve_external_approval.side_effect = cancel_before_reply
+    approval_response(harness, task_id)
+    harness.executor._resolve_external_approval.assert_awaited_once()
+    current = harness.observe(task_id)["result"]
+    assert current["status"]["state"] == "TASK_STATE_CANCELED"
+    assert "pendingApproval" not in current["metadata"]
 
 
 def configure_real_bridge(harness, monkeypatch, handler):

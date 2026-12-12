@@ -1205,7 +1205,7 @@ async def execute_ai_agent_streaming(
                         streaming_manager, sse_task_id, "INPUT_REQUIRED", _logger,
                         partition_key=partition_key,
                     )
-                state.metadata["pending_approval"] = parsed.value
+                    state.metadata["pending_approval"] = parsed.value
                 state.metadata["run_id"] = state.run_id
                 continue
             if parsed.name == "auth_required":

@@ -104,6 +104,7 @@ class AsyncTaskService:
         self.owner = uuid4().hex
         self.runtime: AsyncRuntime | None = None
         self._active: dict[str, asyncio.Task] = {}
+        self._progress: dict[str, _ProgressSink] = {}
         self._accept_lock = asyncio.Lock()
         self._closed = False
         if self.enabled:
@@ -256,6 +257,27 @@ class AsyncTaskService:
             task = task_from_snapshot(row["output_data"][SNAPSHOT_KEY])
         return task
 
+    async def resolve_approval(
+        self, task_id: str, context: Any, approved: bool, reason: str,
+    ) -> bool:
+        observed = await self.observe(task_id, context)
+        if (
+            not self.runtime or self._closed
+            or observed.status.state != _task_state("INPUT_REQUIRED")
+        ):
+            return False
+        return await self.runtime.call(
+            self._resolve_local(observed, context.state["partition_key"], approved, reason)
+        )
+
+    async def _resolve_local(
+        self, observed: Any, partition: str, approved: bool, reason: str,
+    ) -> bool:
+        sink = self._progress.get(observed.id)
+        if not sink or sink.partition != partition:
+            return False
+        return await sink.resolve_approval(observed, approved, reason)
+
     async def cancel(self, task_id: str, context: Any) -> Any:
         partition = str(context.state.get("partition_key") or "")
         row = await run_blocking(self.repository.get, partition, task_id)
@@ -301,6 +323,7 @@ class AsyncTaskService:
             if not await run_blocking(self.repository.save, partition, task):
                 return
             sink = _ProgressSink(self, partition, task)
+            self._progress[task.id] = sink
             work = asyncio.create_task(
                 self._invoke(partition, task, intent, authorization, sink, abandoned)
             )
@@ -353,6 +376,7 @@ class AsyncTaskService:
             await self._stop_backend(task.id)
         finally:
             abandoned.set()
+            self._progress.pop(task.id, None)
             for pending in (work, monitor):
                 if pending and not pending.done():
                     pending.cancel()
@@ -476,31 +500,61 @@ class _ProgressSink:
         self.partition = partition
         self.task = task
         self.last_save = 0.0
+        self._lock = asyncio.Lock()
 
     async def artifact(self, text: str, metadata: dict | None = None) -> None:
         from .a2a_ai_agent_utility import _is_reasoning_meta
 
         if _is_reasoning_meta(metadata):
             return
-        if not self.task.artifacts:
-            self.task.artifacts.append(Artifact(
-                artifact_id="response",
-                parts=[{"text": ""}],
-            ))
-        self.task.artifacts[0].parts[0].text += text
-        now = time.monotonic()
-        if now - self.last_save >= 0.25:
-            await run_blocking(self.service.repository.save, self.partition, self.task)
-            self.last_save = now
+        async with self._lock:
+            if not self.task.artifacts:
+                self.task.artifacts.append(Artifact(
+                    artifact_id="response",
+                    parts=[{"text": ""}],
+                ))
+            self.task.artifacts[0].parts[0].text += text
+            now = time.monotonic()
+            if now - self.last_save >= 0.25:
+                await run_blocking(self.service.repository.save, self.partition, self.task)
+                self.last_save = now
 
     async def status(self, state: str) -> None:
         if state in ("INPUT_REQUIRED", "AUTH_REQUIRED"):
-            self.service._status(self.task, state)
-            await run_blocking(self.service.repository.save, self.partition, self.task)
+            async with self._lock:
+                if state == "AUTH_REQUIRED" and "pendingApproval" in self.task.metadata:
+                    del self.task.metadata["pendingApproval"]
+                self.service._status(self.task, state)
+                await run_blocking(self.service.repository.save, self.partition, self.task)
 
     async def permission(self, details: Any) -> None:
-        self.task.metadata["pendingApproval"] = details
-        await self.status("INPUT_REQUIRED")
+        async with self._lock:
+            self.task.metadata["pendingApproval"] = details
+            self.service._status(self.task, "INPUT_REQUIRED")
+            await run_blocking(self.service.repository.save, self.partition, self.task)
+
+    async def resolve_approval(self, observed: Any, approved: bool, reason: str) -> bool:
+        async with self._lock:
+            if (
+                self.task.status.state != _task_state("INPUT_REQUIRED")
+                or "pendingApproval" not in self.task.metadata
+                or "pendingApproval" not in observed.metadata
+                or self.task.metadata["pendingApproval"] != observed.metadata["pendingApproval"]
+            ):
+                return False
+            if not await self.service.executor._resolve_external_approval(
+                self.task.id, approved, reason
+            ):
+                return False
+            resumed = copy.deepcopy(self.task)
+            self.service._status(resumed, "WORKING")
+            del resumed.metadata["pendingApproval"]
+            if await run_blocking(
+                self.service.repository.save, self.partition, resumed,
+                expected_status="INPUT_REQUIRED",
+            ):
+                self.task.CopyFrom(resumed)
+            return True
 
 
 def async_service(server: Any) -> AsyncTaskService:

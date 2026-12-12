@@ -109,6 +109,11 @@ Execution timeout persists `FAILED` with `execution_deadline_exceeded`, attempts
 a bounded backend stop, and fences later output. The execution budget replaces
 the legacy stream-drain budget in async mode, including during continuous output.
 Approval/auth interruptions remain visible and share that overall budget.
+An async tool permission appears as `INPUT_REQUIRED` with `metadata.pendingApproval`.
+Send `approval_response` with `approval_task_id` and `approved` to the owning
+process. Once the handler accepts the decision, the task returns to `WORKING`
+and clears `pendingApproval` unless it already finished or changed interruption.
+Declining a tool can also resume the agent so it can respond to the denial.
 `A2AProtocolServer.close()` cancels active workers, persists shutdown failures
 where storage is available, and closes the managed loop.
 

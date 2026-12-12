@@ -132,7 +132,7 @@ class A2ATaskRepository(EntityRepository):
                 partition_key=kwargs["partition_key"], task_id=kwargs["task_id"]
             ), False
 
-    def save_async(self, info, *, task_id, status, output_data):
+    def save_async(self, info, *, task_id, status, output_data, expected_status=None):
         import pendulum
         from pynamodb.exceptions import UpdateError
         from ....handlers.async_task_repository import LIVE_STATUSES, TERMINAL_STATUSES
@@ -146,12 +146,11 @@ class A2ATaskRepository(EntityRepository):
         ]
         if status in TERMINAL_STATUSES:
             actions.append(model.completed_at.set(now))
+        condition = model.status.is_in(*LIVE_STATUSES) & (model.task_type == "async_task")
+        if expected_status is not None:
+            condition &= model.status == expected_status
         try:
-            row.update(
-                actions=actions,
-                condition=(model.status.is_in(*LIVE_STATUSES))
-                & (model.task_type == "async_task"),
-            )
+            row.update(actions=actions, condition=condition)
             _fn_mod.purge_cache()(lambda current_info, **keys: None)(
                 info, task_id=task_id
             )

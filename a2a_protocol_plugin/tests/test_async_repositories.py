@@ -143,6 +143,27 @@ def test_terminal_transition_cannot_be_resurrected(repository):
     assert row["completed_at"] is not None
 
 
+def test_approval_requires_current_input_interruption(repository):
+    original = submission()
+    repository.reserve_async(info(), **original)
+
+    def save(status, expected=None):
+        return repository.save_async(
+            info(), task_id=original["task_id"], status=status,
+            output_data={"state": status}, expected_status=expected,
+        )
+
+    assert save("INPUT_REQUIRED")
+    assert save("WORKING", "INPUT_REQUIRED")
+    assert not save("WORKING", "INPUT_REQUIRED")
+    assert save("AUTH_REQUIRED")
+    assert not save("WORKING", "INPUT_REQUIRED")
+    assert save("CANCELED", "AUTH_REQUIRED")
+    assert not save("WORKING", "CANCELED")
+    stored = repository.get_async(partition_key="ep#tenant-a", task_id=original["task_id"])
+    assert stored["output_data"] == {"state": "CANCELED"}
+
+
 def test_concurrent_terminal_decisions_have_one_winner(repository):
     repository.reserve_async(info(), **submission())
     gate = threading.Barrier(3)

@@ -1380,7 +1380,7 @@ class A2ADaemonExecutor(AgentExecutor):
         request_context: RequestContext,
         event_queue: EventQueue,
     ) -> None:
-        """Resolve a pending human approval for an external (Hermes) run."""
+        """Resolve a pending human approval for an external run."""
         # Fix (2026-10-16): the SDK assigns this response its own task id.
         # Permission must target the original run, supplied separately.
         task_id = _context_state_get_any(request_context, "approval_task_id") or _context_get_any(
@@ -1412,13 +1412,13 @@ class A2ADaemonExecutor(AgentExecutor):
             return
 
         if str(task_id).startswith("a2a-async-") and getattr(self, "async_tasks", None):
-            await self.async_tasks.observe(
-                task_id, request_context.call_context
+            resolved = await self.async_tasks.resolve_approval(
+                task_id, request_context.call_context, approved, reason or ""
             )
-
-        resolved = await self._resolve_external_approval(
-            task_id, approved, reason or ""
-        )
+        else:
+            resolved = await self._resolve_external_approval(
+                task_id, approved, reason or ""
+            )
         if resolved:
             self.logger.info(
                 f"Approval resolved for task {task_id}: approved={approved}"

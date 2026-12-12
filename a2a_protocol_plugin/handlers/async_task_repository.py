@@ -70,11 +70,12 @@ class AsyncTaskRepository:
             partition_key=partition, task_id=task_id
         )
 
-    def save(self, partition: str, task: Any) -> bool:
+    def save(self, partition: str, task: Any, *, expected_status: str | None = None) -> bool:
         from .a2a_taskstore import _task_state_name
 
         return get_repo("a2a_task").save_async(
             self._info(partition), task_id=task.id,
+            expected_status=expected_status,
             status=_task_state_name(task.status.state),
             output_data={SNAPSHOT_KEY: sdk_response_to_dict(task)},
         )

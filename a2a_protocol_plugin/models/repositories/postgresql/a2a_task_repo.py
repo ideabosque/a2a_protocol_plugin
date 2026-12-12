@@ -87,7 +87,7 @@ class A2ATaskPGRepository(EntityRepository):
         finally:
             Config.db_session.remove()
 
-    def save_async(self, info, *, task_id, status, output_data):
+    def save_async(self, info, *, task_id, status, output_data, expected_status=None):
         from ....handlers.async_task_repository import LIVE_STATUSES
 
         partition_key = info.context["partition_key"]
@@ -101,12 +101,15 @@ class A2ATaskPGRepository(EntityRepository):
             values["completed_at"] = now
         try:
             restate_tenant(partition_key)
-            changed = session.query(A2ATaskModel).filter(
+            query = session.query(A2ATaskModel).filter(
                 A2ATaskModel.partition_key == partition_key,
                 A2ATaskModel.task_id == task_id,
                 A2ATaskModel.task_type == "async_task",
                 A2ATaskModel.status.in_(LIVE_STATUSES),
-            ).update(values, synchronize_session=False)
+            )
+            if expected_status is not None:
+                query = query.filter(A2ATaskModel.status == expected_status)
+            changed = query.update(values, synchronize_session=False)
             session.commit()
             self._purge_cache(info, partition_key, task_id)
             return bool(changed)
