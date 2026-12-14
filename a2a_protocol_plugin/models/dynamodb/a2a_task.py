@@ -222,7 +222,7 @@ def resolve_a2a_task_list(info: ResolveInfo, **kwargs: dict[str, Any]) -> Any:
 def normalize_actor_id(context: Any) -> str | None:
     """Normalize the trusted gateway actor identity (absent/empty -> None)."""
     value = context.get("_gateway_actor_id") if context else None
-    return str(value).strip() or None
+    return str(value or "").strip() or None
 
 
 @insert_update_decorator(

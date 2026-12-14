@@ -32,6 +32,7 @@ class Repo:
 
     def insert_update(self, info, **values):
         with self.lock:
+            values["actor_id"] = info.context.get("_gateway_actor_id")
             self.rows[values["partition_key"], values["task_id"]] = values
         return values
 
@@ -84,6 +85,8 @@ def test_concurrent_duplicates_share_one_public_task_and_dispatch(env):
     assert len(env[2]) == 1
     assert results[0].id == results[1].id
     assert len(env[0].rows) == len(env[1].rows) == 1
+    assert env[1].rows["banyan#tenant-a", results[0].id]["actor_id"] == "user-a"
+    assert next(iter(env[0].rows.values()))["setting"]["actor_id"] == "user-a"
 
 
 def test_terminal_replay_does_not_dispatch(env):
@@ -136,4 +139,5 @@ def test_expired_abandoned_reservation_becomes_failed(env, monkeypatch):
     monkeypatch.setattr(sub.time, "time", lambda: record["deadline"] + 1)
     sub.observe(first.id, context(), logging.getLogger(__name__))
     assert env[1].rows["banyan#tenant-a", first.id]["status"] == "failed"
+    assert env[1].rows["banyan#tenant-a", first.id]["actor_id"] == "user-a"
     assert len(env[2]) == 1

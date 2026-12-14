@@ -38,7 +38,7 @@ def _normalized_actor_id(info: ResolveInfo) -> Optional[str]:
     """Normalize the trusted gateway actor identity (absent/empty -> None)."""
     context = info.context if info is not None else None
     value = context.get("_gateway_actor_id") if context else None
-    return str(value).strip() or None
+    return str(value or "").strip() or None
 
 
 class A2AMessagePGRepository(EntityRepository):

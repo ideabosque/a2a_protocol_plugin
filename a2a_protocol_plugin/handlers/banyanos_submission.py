@@ -26,19 +26,25 @@ def _repo():
     return get_repo("a2a_setting")
 
 
-def _info(partition):
-    return SimpleNamespace(context={"partition_key": partition, "logger": Config.logger})
+def _info(context):
+    """Pass the trusted actor on the first write because ownership is immutable."""
+    return SimpleNamespace(context={
+        "partition_key": context.state["partition_key"],
+        "_gateway_actor_id": context.state.get("_gateway_actor_id"),
+        "logger": Config.logger,
+    })
 
 
 def _read_task(task_id, context):
     return run_async(Config.a2a_server.task_store.get(task_id, context))
 
 
-def _write_task(partition, task_id, context_id, agent_id, status, output=None):
+def _write_task(context, task_id, context_id, agent_id, status, output=None):
+    partition = context.state["partition_key"]
     endpoint, _, part = partition.partition("#")
     _set_rls(partition)
     get_repo("a2a_task").insert_update(
-        _info(partition), partition_key=partition, task_id=task_id,
+        _info(context), partition_key=partition, task_id=task_id,
         endpoint_id=endpoint, part_id=part, task_type="message_response",
         assigned_agent_id=agent_id, status=status, context_id=context_id,
         output_data=output, updated_by="banyanos_submission",
@@ -85,7 +91,7 @@ def send_once(request, context, handler, logger):
     endpoint, _, part = partition.partition("#")
     _set_rls(partition)
     reserved = _repo().claim(
-        _info(partition), partition_key=partition, setting_id="a2a_submit#" + digest,
+        _info(context), partition_key=partition, setting_id="a2a_submit#" + digest,
         endpoint_id=endpoint, part_id=part, setting=record, updated_by="banyanos_submission",
     )
     if not reserved:
@@ -96,7 +102,7 @@ def send_once(request, context, handler, logger):
             raise InvalidParamsError(message="messageId was reused in another context")
         task = observe(task_id, context, logger)
         return task or _agent_error_task_event(task_id, existing["context_id"], "SUBMITTED")
-    _write_task(partition, task_id, context_id, agent_id, "in_progress")
+    _write_task(context, task_id, context_id, agent_id, "in_progress")
     # The SDK uses the durable ID for every persistence/event path.
     message.task_id = task_id
     message.context_id = context_id
@@ -104,7 +110,7 @@ def send_once(request, context, handler, logger):
     try:
         return run_async(handler.on_message_send(request, context))
     except Exception:
-        _write_task(partition, task_id, context_id, agent_id, "failed",
+        _write_task(context, task_id, context_id, agent_id, "failed",
                     {"content": "", "error_message": "Backend dispatch failed; inspect task before retry"})
         raise
 
@@ -145,7 +151,7 @@ def observe(task_id, context, logger, cancel=False):
             output = backend.get("outputPayload") or {}
             if isinstance(output, str):
                 output = json.loads(output)
-            _write_task(partition, task_id, record["context_id"], record["agent_id"], mapping[status],
+            _write_task(context, task_id, record["context_id"], record["agent_id"], mapping[status],
                         {"content": output.get("content", ""), "error_message": backend.get("errorMessage", ""),
                          "backend_task_id": backend_id})
             return _read_task(task_id, context)
@@ -153,6 +159,6 @@ def observe(task_id, context, logger, cancel=False):
         from a2a.utils.errors import InvalidParamsError
         raise InvalidParamsError(message="Task acceptance is pending; observe before cancellation")
     if record["deadline"] < time.time():
-        _write_task(partition, task_id, record["context_id"], record["agent_id"], "failed",
+        _write_task(context, task_id, record["context_id"], record["agent_id"], "failed",
                     {"content": "", "error_message": "Task observation deadline exceeded; no resubmission performed"})
     return _read_task(task_id, context)

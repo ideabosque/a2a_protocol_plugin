@@ -397,6 +397,16 @@ TRUSTED_ACTOR_CONTEXT = {
 @pytest.mark.unit
 @pytest.mark.a2a
 class TestContinuationOwnership:
+    def test_storage_failure_hides_internal_details(self, monkeypatch):
+        harness = _EngineHarness(monkeypatch)
+        harness.set_repo(context_actors=[])
+        harness._repo.get_context_actors.side_effect = RuntimeError("SELECT private_data")
+        response = harness.send(
+            context=TRUSTED_ACTOR_CONTEXT, message_extra={"contextId": "ctx"}
+        )
+        assert response["error"] == {"code": -32603, "message": "Internal A2A error"}
+        harness.send_bridge.assert_not_awaited()
+
     def test_foreign_actor_denied_before_backend_call(self, monkeypatch):
         harness = _EngineHarness(monkeypatch)
         harness.set_repo(context_actors=["bob"])
@@ -639,6 +649,20 @@ class TestExecutorRequestActor:
         assert _request_actor_id(SimpleNamespace(call_context=SimpleNamespace(state={}))) is None
         assert _request_actor_id(None) is None
         assert _request_actor_id({"state": {"_gateway_actor_id": ""}}) is None
+
+
+@pytest.mark.unit
+@pytest.mark.a2a
+@pytest.mark.parametrize("value, expected", [(None, None), (" ", None), (" alice ", "alice")])
+def test_actor_normalization(value, expected):
+    from a2a_protocol_plugin.models.dynamodb import a2a_message, a2a_task
+    from a2a_protocol_plugin.models.repositories.postgresql import a2a_message_repo, a2a_task_repo
+
+    context = {"_gateway_actor_id": value}
+    for model in (a2a_message, a2a_task):
+        assert model.normalize_actor_id(context) == expected
+    for repository in (a2a_message_repo, a2a_task_repo):
+        assert repository._normalized_actor_id(_Info(context)) == expected
 
 
 # ---------------------------------------------------------------------------

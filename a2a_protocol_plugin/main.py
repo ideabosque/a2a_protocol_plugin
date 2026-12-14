@@ -482,13 +482,13 @@ class A2ADaemonEngine(Graphql):
 
             return _dumps(result)
 
-        except ImportError as e:
+        except ImportError:
             return _dumps(
                 {
                     "jsonrpc": "2.0",
                     "error": {
                         "code": -32603,
-                        "message": f"A2A SDK types not available: {e}",
+                        "message": "A2A SDK types not available",
                     },
                     "id": params.get("id"),
                 }
@@ -507,16 +507,17 @@ class A2ADaemonEngine(Graphql):
 
                 if isinstance(e, A2AError):
                     code = JSON_RPC_ERROR_CODE_MAP.get(type(e), -32603)
-                    return _dumps(
-                        jsonrpc_error_response(code, str(e), params.get("id"))
-                    )
+                    if code != -32603:
+                        return _dumps(
+                            jsonrpc_error_response(code, str(e), params.get("id"))
+                        )
             except ImportError:
                 pass
-            self.logger.error(f"Error handling JSON-RPC: {e}", exc_info=True)
+            self.logger.error("A2A JSON-RPC failure: %s", type(e).__name__)
             return _dumps(
                 {
                     "jsonrpc": "2.0",
-                    "error": {"code": -32603, "message": str(e)},
+                    "error": {"code": -32603, "message": "Internal A2A error"},
                     "id": params.get("id"),
                 }
             )
